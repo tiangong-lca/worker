@@ -36,9 +36,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-11-27
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: 8691b806408be110db06162d2c143ea5a29901af
-lastReviewedNote: "Worker #381 reviewed the snapshot builder and provider linking ownership boundaries for the bilingual guidance."
+lastReviewedNote: "Worker #397. Reviewed the solver-core diagnostic and the snapshot builder annual-volume policy boundary."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml

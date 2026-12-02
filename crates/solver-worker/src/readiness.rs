@@ -1577,6 +1577,7 @@ mod tests {
                 failure_reason: None,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: Some(CompiledProviderGeographyTier::SameCountry),
                 supply_region_source: Some(
                     CompiledProviderSupplyRegionSource::ConsumerProcessLocation,
@@ -1601,6 +1602,7 @@ mod tests {
                 failure_reason: Some(CompiledProviderFailureReason::NoProviderCandidates),
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
                 supply_region_source: Some(
                     CompiledProviderSupplyRegionSource::ConsumerProcessLocation,
@@ -1610,5 +1612,37 @@ mod tests {
                 allocations: Vec::new(),
             }
         }
+    }
+
+    #[test]
+    fn incomplete_annual_volume_tier_does_not_block_default_readiness() {
+        let mut input = fixture_input(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            true,
+        );
+        input.coverage.matching.matched_unique_provider = 0;
+        input.coverage.matching.matched_multi_provider = 1;
+        input.coverage.matching.matched_multi_resolved = 1;
+        input.coverage.matching.matched_multi_fallback_equal = 0;
+        let decision = &mut input.compiled_graph.as_mut().unwrap().provider_decisions[0];
+        decision.decision_kind = Some(CompiledProviderDecisionKind::MultiResolved);
+        decision.resolution_strategy =
+            Some(CompiledProviderResolutionStrategy::SplitByProcessVolume);
+        decision.used_equal_fallback = false;
+        decision.volume_fallback_to_one_count = 1;
+        decision.annual_volume_fallback_reason =
+            Some(crate::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier);
+
+        let report = verify_matrix_readiness(&input);
+        assert_eq!(report.status, ReadinessStatus::Passed);
+        assert!(
+            !report
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == "provider_closure_equal_fallback")
+        );
     }
 }

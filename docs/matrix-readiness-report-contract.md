@@ -24,9 +24,9 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-11-19
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: 3cba273e5e029fadd62278498116cc27240186de
-lastReviewedNote: "Worker #288 reviewed environment-independent finite diagnostics and preserved native signed-flow selection, numerical eligibility, readiness and calculation identity. Regional guidance now consistently permits eligible diagonal contributions."
+lastReviewedNote: "Worker #397/#398 reviewed the scoped SCC diagnostic and non-blocking incomplete annual-volume tier equal fallback."
 related:
   - AGENTS.md
   - .docpact/config.yaml
@@ -123,7 +123,7 @@ Provider-link 的运行时决策顺序由 `docs/provider-linking.md` 维护。�
 
 单个 targetless full allocation 只有在 Process 有唯一 reference exchange、其有效 internal ID 等于 quantitative reference、且 fraction 为 canonical `100` 或 legacy string 精确 `"100%"` 时才推断为 factor `1.0`，并计入 `legacy_single_reference_target_inferred_count`。旧 `legacy_single_output_target_inferred_count` 仅为兼容字段。方向不参与该推断。
 
-默认供应者规则 `split_by_process_volume` 在快照中记录 `provider_lineage_policy = volume-lineage-evidence-v2`，其他显式规则记录 `version-exact-lineage-gate-v1`。复核供应者选择时，应一起读取快照里的规则和策略版本。
+默认供应者规则 `split_by_process_volume` 在快照中记录 `provider_lineage_policy = volume-lineage-evidence-v3`，其他显式规则记录 `version-exact-lineage-gate-v1`。复核供应者选择时，应一起读取快照里的规则和策略版本。整层均分的产量诊断保留在编译图的供应者决定内（记录 `annual_volume_fallback_reason = incomplete_annual_volume_tier`，同时保持 `used_equal_fallback = false`，以免默认就绪策略因 `provider_closure_equal_fallback` 阻断快照）。SCC 生产性检查是 solver-core 的独立诊断接口，现行就绪报告继续采用原有字段和判定流程。
 
 普通快照构建使用 `allocation_semantics_version = tidas-reference-allocation-v5`、`link_semantics_version = signed-flow-balance-v1` 和 `source_closure_policy = path-aware-bounded-frontier-v2`。构建配置、边界策略、Flow 身份策略和所用 Model 内容的摘要都参与 `source-fingerprint:v5`，用于判断能否复用构建结果。新计算直接使用已有快照时，Worker 校验其中的 `calculation_fingerprint`。默认供应者链接策略已纳入该指纹，旧指纹的快照须重新构建。[计算身份契约](scope-closure-contract.md#calculation-implementation-identity)
 

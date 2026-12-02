@@ -25,9 +25,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-11-27
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: 8691b806408be110db06162d2c143ea5a29901af
-lastReviewedNote: "Worker #288 reviewed environment-independent finite diagnostics and preserved native signed-flow selection, numerical eligibility, readiness and calculation identity. Regional guidance now consistently permits eligible diagonal contributions."
+lastReviewedNote: "Worker #397. Reviewed calculation identity and the unchanged job and result schema."
 related:
   - AGENTS.md
   - .docpact/config.yaml

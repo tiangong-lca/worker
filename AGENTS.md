@@ -43,9 +43,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-11-27
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: 8691b806408be110db06162d2c143ea5a29901af
-lastReviewedNote: "Worker #381 records the English counterpart of the provider linking runtime contract."
+lastReviewedNote: "Worker #397. Reviewed the existing solver and snapshot proof boundaries for the additive diagnostics."
 related:
   - .docpact/config.yaml
   - docs/agents/repo-validation.md

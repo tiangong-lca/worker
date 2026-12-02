@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-11-27"
+lastReviewedAt: "2026-12-01"
 lastReviewedCommit: "8691b806408be110db06162d2c143ea5a29901af"
-lastReviewedNote: "Worker #381 routes both language editions of the linking contract and methodology together."
+lastReviewedNote: "Worker #397. Reviewed routing for the additive productivity diagnostic and annual-volume policy."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.

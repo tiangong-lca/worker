@@ -1540,6 +1540,7 @@ mod tests {
                     failure_reason: None,
                     used_equal_fallback: false,
                     volume_fallback_to_one_count: 0,
+                    annual_volume_fallback_reason: None,
                     geography_tier: None,
                     supply_region_source: None,
                     supply_region_location: None,

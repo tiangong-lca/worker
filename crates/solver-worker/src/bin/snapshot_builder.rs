@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::{CommandFactory, Parser};
 
+#[path = "snapshot_builder/annual_volume.rs"]
+mod annual_volume;
+use annual_volume::AnnualVolume;
+
 #[path = "snapshot_builder/provider_impact.rs"]
 mod provider_impact;
 #[path = "snapshot_builder/source_reader.rs"]
@@ -518,6 +522,7 @@ struct ProcessMeta {
     location: Option<String>,
     reference_year: Option<i32>,
     annual_supply_or_production_volume: Option<f64>,
+    declared_annual_volume: Option<AnnualVolume>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -3332,13 +3337,18 @@ async fn build_review_submit_overlay_graph(
     let mut graph = baseline_graph.clone();
     let target_idx = i32::try_from(graph.processes.len())
         .map_err(|_| anyhow::anyhow!("overlay target index overflow"))?;
-    let (target_meta, mut target_exchanges, _target_flow_ids, target_reference, target_allocation) =
-        parse_process_chunk(
-            target_row,
-            target_idx,
-            reference_normalization_mode,
-            allocation_mode,
-        )?;
+    let (
+        mut target_meta,
+        mut target_exchanges,
+        _target_flow_ids,
+        target_reference,
+        target_allocation,
+    ) = parse_process_chunk(
+        target_row,
+        target_idx,
+        reference_normalization_mode,
+        allocation_mode,
+    )?;
     let target_partition = classify_scope_partition(target_row, include_user_id);
     graph.processes.push(CompiledProcess {
         process_idx: target_meta.process_idx,
@@ -3397,6 +3407,19 @@ async fn build_review_submit_overlay_graph(
     flow_requests
         .omitted
         .retain(|flow_id| !baseline_omitted_versions.contains_key(flow_id));
+    if target_meta.declared_annual_volume.is_some()
+        && let Some(reference) = target_exchanges
+            .iter()
+            .find(|exchange| exchange.is_reference_exchange)
+    {
+        if !reference.flow_version.is_empty() && reference.flow_version != "unknown" {
+            flow_requests.exact.insert(flow_link_identity(reference));
+        } else if let Some(version) = baseline_omitted_versions.get(&reference.flow_id) {
+            flow_requests
+                .exact
+                .insert(flow_link_identity_from_parts(reference.flow_id, version));
+        }
+    }
     let mut flow_meta = fetch_flow_meta(pool, &flow_requests, None).await?;
     validate_allocation_target_flows(&allocation_targets, &flow_meta)?;
     flow_meta
@@ -3407,6 +3430,27 @@ async fn build_review_submit_overlay_graph(
         &flow_meta,
         &baseline_flow_identities,
     )?;
+    if target_meta.declared_annual_volume.is_some()
+        && let Some(reference) = target_exchanges
+            .iter()
+            .find(|exchange| exchange.is_reference_exchange)
+        && let Some(flow) = flow_meta.by_identity.get(&flow_link_identity(reference))
+    {
+        let identity = flow_link_identity(reference);
+        let units =
+            fetch_flow_release_metadata(pool, &HashMap::from([(identity.clone(), flow.clone())]))
+                .await?;
+        let unit = units
+            .get(&identity)
+            .and_then(|metadata| metadata.reference_unit.as_deref());
+        target_meta.annual_supply_or_production_volume =
+            normalized_annual_volume(&target_meta, unit);
+        graph
+            .processes
+            .last_mut()
+            .expect("overlay process")
+            .annual_supply_or_production_volume = target_meta.annual_supply_or_production_volume;
+    }
     let mut flow_space_by_identity = graph
         .flows
         .iter()
@@ -3561,6 +3605,7 @@ fn process_meta_from_compiled(process: &CompiledProcess) -> ProcessMeta {
         location: process.location.clone(),
         reference_year: process.reference_year,
         annual_supply_or_production_volume: process.annual_supply_or_production_volume,
+        declared_annual_volume: None,
     }
 }
 
@@ -4723,9 +4768,8 @@ fn parse_process_chunk(
         model_version: proc_row.model_version.clone(),
         location: parse_process_location(&proc_row.json),
         reference_year: parse_process_reference_year(&proc_row.json),
-        annual_supply_or_production_volume: parse_process_annual_supply_or_production_volume(
-            &proc_row.json,
-        ),
+        annual_supply_or_production_volume: None,
+        declared_annual_volume: parse_process_annual_supply_or_production_volume(&proc_row.json),
     };
     let mut local_exchanges = Vec::new();
     let mut local_flow_ids = BTreeSet::new();
@@ -4992,6 +5036,7 @@ fn compile_signed_flow_balances(
             failure_reason,
             used_equal_fallback,
             volume_fallback_to_one_count,
+            annual_volume_fallback_reason,
             geography_tier,
             allocations,
         ) = if gate.unresolved {
@@ -5003,6 +5048,7 @@ fn compile_signed_flow_balances(
                 Some(CompiledProviderFailureReason::LineageOverlapRequiresBinding),
                 false,
                 0,
+                None,
                 None,
                 Vec::new(),
             )
@@ -5023,6 +5069,7 @@ fn compile_signed_flow_balances(
                 None,
                 false,
                 0,
+                None,
                 Some(provider_geography_tier(
                     supply_region_anchor.location.as_deref(),
                     balancing_meta.location.as_deref(),
@@ -5053,6 +5100,7 @@ fn compile_signed_flow_balances(
                         None,
                         resolution.used_equal_fallback,
                         resolution.volume_fallback_to_one_count,
+                        resolution.annual_volume_fallback_reason,
                         resolution.geography_tier,
                         resolution
                             .allocations
@@ -5073,6 +5121,7 @@ fn compile_signed_flow_balances(
                         false,
                         0,
                         None,
+                        None,
                         Vec::new(),
                     )
                 }
@@ -5085,6 +5134,7 @@ fn compile_signed_flow_balances(
                 Some(no_balancing_reference_failure_reason(candidate_ports)),
                 false,
                 0,
+                None,
                 None,
                 Vec::new(),
             )
@@ -5103,6 +5153,7 @@ fn compile_signed_flow_balances(
             failure_reason,
             used_equal_fallback,
             volume_fallback_to_one_count,
+            annual_volume_fallback_reason,
             geography_tier,
             supply_region_source: Some(supply_region_anchor.source),
             supply_region_location: supply_region_anchor.location.clone(),
@@ -5315,6 +5366,28 @@ async fn compile_scope_graph_from_source(
         );
     }
 
+    let allocation_targets = processes
+        .iter()
+        .map(allocation_target_flow_identities)
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let flow_requests = collect_exchange_flow_reference_requests(&exchanges);
+    let flow_meta = source.flow_meta(&flow_requests, versioned_scope).await?;
+    validate_allocation_target_flows(&allocation_targets, &flow_meta)?;
+    resolve_requested_flow_versions(&mut exchanges, &flow_meta)?;
+    let flow_release_metadata = source.flow_release_metadata(&flow_meta.by_identity).await?;
+    for exchange in exchanges
+        .iter()
+        .filter(|exchange| exchange.is_reference_exchange)
+    {
+        let reference_unit = flow_release_metadata
+            .get(&flow_link_identity(exchange))
+            .and_then(|metadata| metadata.reference_unit.as_deref());
+        let meta = &mut process_meta[usize::try_from(exchange.process_idx)?];
+        meta.annual_supply_or_production_volume = normalized_annual_volume(meta, reference_unit);
+    }
     let mut compiled_processes = Vec::with_capacity(process_meta.len());
     for meta in &process_meta {
         let row = processes
@@ -5334,18 +5407,6 @@ async fn compile_scope_graph_from_source(
         });
     }
 
-    let allocation_targets = processes
-        .iter()
-        .map(allocation_target_flow_identities)
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<BTreeSet<_>>();
-    let flow_requests = collect_exchange_flow_reference_requests(&exchanges);
-    let flow_meta = source.flow_meta(&flow_requests, versioned_scope).await?;
-    validate_allocation_target_flows(&allocation_targets, &flow_meta)?;
-    resolve_requested_flow_versions(&mut exchanges, &flow_meta)?;
-    let flow_release_metadata = source.flow_release_metadata(&flow_meta.by_identity).await?;
     for exchange in &exchanges {
         let identity = flow_link_identity(exchange);
         if !flow_meta.by_identity.contains_key(&identity) {
@@ -6374,6 +6435,8 @@ struct MultiProviderResolution {
     resolution_strategy: CompiledProviderResolutionStrategy,
     used_equal_fallback: bool,
     volume_fallback_to_one_count: i32,
+    annual_volume_fallback_reason:
+        Option<solver_worker::compiled_graph::AnnualVolumeFallbackReason>,
     geography_tier: Option<CompiledProviderGeographyTier>,
 }
 
@@ -6558,6 +6621,7 @@ fn resolve_multi_provider(
             resolution_strategy: CompiledProviderResolutionStrategy::SplitEqual,
             used_equal_fallback: false,
             volume_fallback_to_one_count: 0,
+            annual_volume_fallback_reason: None,
             geography_tier: None,
         }
     };
@@ -6615,6 +6679,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::BestProviderStrict,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6642,6 +6707,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::SplitByEvidence,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6665,6 +6731,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::SplitByEvidence,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6699,53 +6766,43 @@ fn split_by_process_volume(
         .into_iter()
         .filter_map(|(provider_idx, tier)| (tier == selected_tier).then_some(provider_idx))
         .collect::<Vec<_>>();
-    let mut raw_weights = Vec::<(i32, f64, bool)>::with_capacity(selected_providers.len());
-    for provider_idx in selected_providers {
-        let provider = process_meta_for_idx(process_meta, provider_idx)
-            .ok_or_else(|| anyhow::anyhow!("missing provider process meta idx={provider_idx}"))?;
-        let (raw_weight, used_fallback_to_one) = provider_volume_raw_weight(provider);
-        raw_weights.push((provider_idx, raw_weight, used_fallback_to_one));
-    }
-    let mut weight_sum = raw_weights
+    let eligible = selected_providers
         .iter()
-        .map(|(_, raw_weight, _)| *raw_weight)
-        .sum::<f64>();
-    // Each weight is finite and positive. Scale only if their sum overflows.
-    if !weight_sum.is_finite() {
-        let largest = raw_weights
-            .iter()
-            .map(|(_, weight, _)| *weight)
-            .fold(0.0, f64::max);
-        for (_, weight, _) in &mut raw_weights {
-            *weight /= largest;
-        }
-        weight_sum = raw_weights.iter().map(|(_, weight, _)| *weight).sum();
-    }
-    let volume_fallback_to_one_count = i32::try_from(
-        raw_weights
-            .iter()
-            .filter(|(_, _, used_fallback_to_one)| *used_fallback_to_one)
-            .count(),
-    )
-    .map_err(|_| anyhow::anyhow!("volume fallback count overflow"))?;
+        .map(|idx| {
+            let provider = process_meta_for_idx(process_meta, *idx)
+                .ok_or_else(|| anyhow::anyhow!("missing provider process meta idx={idx}"))?;
+            Ok(provider
+                .annual_supply_or_production_volume
+                .filter(|v| v.is_finite() && *v > 0.0))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let ineligible_count = eligible.iter().filter(|volume| volume.is_none()).count();
+    let incomplete_tier = selected_providers.len() >= 2 && ineligible_count != 0;
+    let largest = eligible.iter().flatten().copied().fold(0.0, f64::max);
+    let weights = if selected_providers.len() == 1 || incomplete_tier {
+        vec![1.0 / selected_providers.len() as f64; selected_providers.len()]
+    } else {
+        let scaled = eligible
+            .into_iter()
+            .flatten()
+            .map(|v| v / largest)
+            .collect::<Vec<_>>();
+        let total: f64 = scaled.iter().sum();
+        scaled.into_iter().map(|v| v / total).collect()
+    };
 
     Ok(MultiProviderResolution {
-        allocations: raw_weights
-            .into_iter()
-            .map(|(provider_idx, raw_weight, _)| (provider_idx, raw_weight / weight_sum))
-            .collect(),
+        allocations: selected_providers.into_iter().zip(weights).collect(),
         resolution_strategy: CompiledProviderResolutionStrategy::SplitByProcessVolume,
+        // Incomplete annual-volume tiers fall back to equal shares without triggering equal-fallback readiness blockers.
         used_equal_fallback: false,
-        volume_fallback_to_one_count,
+        volume_fallback_to_one_count: i32::try_from(ineligible_count)
+            .map_err(|_| anyhow::anyhow!("ineligible annual volume count overflow"))?,
+        annual_volume_fallback_reason: incomplete_tier.then_some(
+            solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier,
+        ),
         geography_tier: Some(selected_tier),
     })
-}
-
-fn provider_volume_raw_weight(provider: &ProcessMeta) -> (f64, bool) {
-    match provider.annual_supply_or_production_volume {
-        Some(value) if value.is_finite() && value > 0.0 => (value, false),
-        _ => (1.0, true),
-    }
 }
 
 fn same_model_preferred_provider_indices(
@@ -7564,8 +7621,8 @@ fn resolve_process_selection_with_flow_versions(
                     model_version: proc_row.model_version.clone(),
                     location: parse_process_location(&proc_row.json),
                     reference_year: parse_process_reference_year(&proc_row.json),
-                    annual_supply_or_production_volume:
-                        parse_process_annual_supply_or_production_volume(&proc_row.json),
+                    annual_supply_or_production_volume: None,
+                    declared_annual_volume: None,
                 });
                 residual_exchanges_by_idx.push(Vec::new());
                 continue;
@@ -10302,31 +10359,36 @@ fn parse_process_reference_year(process_json: &Value) -> Option<i32> {
     }
 }
 
-fn parse_process_annual_supply_or_production_volume(process_json: &Value) -> Option<f64> {
-    let value = process_json
-        .get("processDataSet")
-        .and_then(|v| v.get("modellingAndValidation"))
-        .and_then(|v| v.get("dataSourcesTreatmentAndRepresentativeness"))
-        .and_then(|v| v.get("annualSupplyOrProductionVolume"))?;
-    parse_string_multi_lang_number_prefix(value)
-}
-
-fn parse_string_multi_lang_number_prefix(value: &Value) -> Option<f64> {
+fn parse_process_annual_supply_or_production_volume(process_json: &Value) -> Option<AnnualVolume> {
+    let value = process_json.pointer("/processDataSet/modellingAndValidation/dataSourcesTreatmentAndRepresentativeness/annualSupplyOrProductionVolume")?;
     match value {
-        Value::Array(items) => items.iter().find_map(parse_string_multi_lang_number_prefix),
-        Value::Object(_) => value
-            .get("#text")
-            .and_then(Value::as_str)
-            .and_then(parse_positive_number_prefix),
-        Value::String(text) => parse_positive_number_prefix(text),
-        _ => None,
+        Value::Array(items) => {
+            let claims = items
+                .iter()
+                .map(volume_text)
+                .filter(|text| text.is_none_or(|text| !text.trim().is_empty()))
+                .map(|text| text.and_then(AnnualVolume::parse))
+                .collect::<Option<Vec<_>>>()?;
+            let first = *claims.first()?;
+            claims
+                .iter()
+                .all(|claim| first.agrees_with(*claim))
+                .then_some(first)
+        }
+        other => volume_text(other).and_then(AnnualVolume::parse),
     }
 }
 
-fn parse_positive_number_prefix(text: &str) -> Option<f64> {
-    let token = text.split_whitespace().next()?;
-    let value = token.replace(',', "").parse::<f64>().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value)
+fn volume_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(_) => value.get("#text")?.as_str(),
+        _ => value.as_str(),
+    }
+}
+
+fn normalized_annual_volume(meta: &ProcessMeta, reference_unit: Option<&str>) -> Option<f64> {
+    meta.declared_annual_volume?
+        .in_reference_unit(reference_unit?)
 }
 
 fn classify_source_flow_type(flow_json: &Value) -> CompiledSourceFlowType {
@@ -14551,6 +14613,7 @@ mod tests {
                     failure_reason: None,
                     used_equal_fallback: false,
                     volume_fallback_to_one_count: 0,
+                    annual_volume_fallback_reason: None,
                     geography_tier: Some(CompiledProviderGeographyTier::SameCountry),
                     supply_region_source: Some(
                         CompiledProviderSupplyRegionSource::ConsumerProcessLocation,
@@ -14576,6 +14639,7 @@ mod tests {
                     failure_reason: None,
                     used_equal_fallback: false,
                     volume_fallback_to_one_count: 1,
+                    annual_volume_fallback_reason: None,
                     geography_tier: Some(CompiledProviderGeographyTier::LocalSubnational),
                     supply_region_source: Some(
                         CompiledProviderSupplyRegionSource::ExchangeLocation,
@@ -14605,6 +14669,7 @@ mod tests {
                     failure_reason: Some(CompiledProviderFailureReason::NoProviderCandidates),
                     used_equal_fallback: false,
                     volume_fallback_to_one_count: 0,
+                    annual_volume_fallback_reason: None,
                     geography_tier: None,
                     supply_region_source: Some(CompiledProviderSupplyRegionSource::Unspecified),
                     supply_region_location: None,
@@ -14883,6 +14948,7 @@ mod tests {
             location: location.map(ToOwned::to_owned),
             reference_year: Some(2026),
             annual_supply_or_production_volume: annual_volume,
+            declared_annual_volume: None,
         }
     }
 
@@ -15192,10 +15258,12 @@ mod tests {
         let object_process = process_json_with_metadata(
             &[("Output", Uuid::new_v4())],
             Some("CN"),
-            Some("1,234.5 kg reference flow"),
+            Some("1,234.5 kg/year"),
         );
         assert_close(
-            parse_process_annual_supply_or_production_volume(&object_process).expect("parse"),
+            parse_process_annual_supply_or_production_volume(&object_process)
+                .and_then(|v| v.in_reference_unit("kg"))
+                .expect("parse"),
             1234.5,
         );
 
@@ -15205,21 +15273,32 @@ mod tests {
                     "dataSourcesTreatmentAndRepresentativeness": {
                         "annualSupplyOrProductionVolume": [
                             { "#text": "" },
-                            { "#text": "12.5 t reference flow" }
+                            { "#text": "12.5 t/year" },
+                            { "#text": "12500 kg/year" }
                         ]
                     }
                 }
             }
         });
         assert_close(
-            parse_process_annual_supply_or_production_volume(&array_process).expect("parse"),
+            parse_process_annual_supply_or_production_volume(&array_process)
+                .and_then(|v| v.in_reference_unit("t"))
+                .expect("parse"),
             12.5,
         );
     }
 
     #[test]
     fn annual_supply_or_production_volume_ignores_invalid_or_non_positive_values() {
-        for text in ["", "abc kg", "0 kg", "-5 kg", "NaN kg"] {
+        for text in [
+            "",
+            "abc kg",
+            "0 kg/year",
+            "-5 kg/year",
+            "NaN kg/year",
+            "1000 kg/year; normalization-only",
+            "year 2024, 5000t",
+        ] {
             let process =
                 process_json_with_metadata(&[("Output", Uuid::new_v4())], Some("CN"), Some(text));
             assert!(
@@ -15291,10 +15370,10 @@ mod tests {
     }
 
     #[test]
-    fn split_by_process_volume_falls_back_to_one_for_missing_volume() {
-        let process_meta = vec![
+    fn split_by_process_volume_falls_back_to_equal_for_incomplete_tier() {
+        let mut process_meta = vec![
             test_process_meta(0, Some("CN-BJ"), None),
-            test_process_meta(1, Some("CN-BJ"), Some(9.0)),
+            test_process_meta(1, Some("CN-BJ"), Some(1000.0)),
             test_process_meta(2, Some("CN-BJ"), None),
         ];
         let exchange = ParsedExchange {
@@ -15327,11 +15406,44 @@ mod tests {
         };
 
         assert_eq!(resolution.volume_fallback_to_one_count, 1);
+        assert!(!resolution.used_equal_fallback);
+        assert_eq!(
+            resolution.annual_volume_fallback_reason,
+            Some(solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier)
+        );
         assert_eq!(resolution.allocations.len(), 2);
         assert_eq!(resolution.allocations[0].0, 1);
-        assert_close(resolution.allocations[0].1, 0.9);
+        assert_close(resolution.allocations[0].1, 0.5);
         assert_eq!(resolution.allocations[1].0, 2);
-        assert_close(resolution.allocations[1].1, 0.1);
+        assert_close(resolution.allocations[1].1, 0.5);
+
+        for text in [
+            "1000 kg/year; normalization-only",
+            "year 2024, 5000t",
+            "20 m3/year",
+            "500 kg/year",
+            "500kg/year",
+        ] {
+            process_meta[1].declared_annual_volume = super::AnnualVolume::parse("1 t/year");
+            process_meta[2].declared_annual_volume = super::AnnualVolume::parse(text);
+            for meta in &mut process_meta {
+                meta.annual_supply_or_production_volume =
+                    super::normalized_annual_volume(meta, Some("kg"));
+            }
+            let result = super::split_by_process_volume(&exchange, &[1, 2], &process_meta).unwrap();
+            assert!(!result.used_equal_fallback);
+            if matches!(text, "500 kg/year" | "500kg/year") {
+                assert_eq!(result.annual_volume_fallback_reason, None);
+                assert_close(result.allocations[0].1, 2.0 / 3.0);
+                assert_close(result.allocations[1].1, 1.0 / 3.0);
+            } else {
+                assert_eq!(
+                    result.annual_volume_fallback_reason,
+                    Some(solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier)
+                );
+                assert_eq!(result.allocations, vec![(1, 0.5), (2, 0.5)]);
+            }
+        }
     }
 
     #[test]
@@ -16184,6 +16296,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 1,
@@ -16195,6 +16308,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 2,
@@ -16206,6 +16320,7 @@ mod tests {
                 location: Some("GLO".to_owned()),
                 reference_year: Some(2010),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
         ];
         let exchange = ParsedExchange {
@@ -16260,6 +16375,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 1,
@@ -16271,6 +16387,7 @@ mod tests {
                 location: Some("CN".to_owned()),
                 reference_year: Some(2024),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 2,
@@ -16282,6 +16399,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
         ];
         let exchange = ParsedExchange {
@@ -16330,6 +16448,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 1,
@@ -16341,6 +16460,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 2,
@@ -16352,6 +16472,7 @@ mod tests {
                 location: Some("CN".to_owned()),
                 reference_year: Some(2024),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
         ];
         let exchange = ParsedExchange {
@@ -16402,6 +16523,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 1,
@@ -16413,6 +16535,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 2,
@@ -16424,6 +16547,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
         ];
         let exchange = ParsedExchange {
@@ -16471,6 +16595,7 @@ mod tests {
                 location: Some("CN-BJ".to_owned()),
                 reference_year: Some(2026),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 1,
@@ -16482,6 +16607,7 @@ mod tests {
                 location: Some("GLO".to_owned()),
                 reference_year: None,
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
             ProcessMeta {
                 process_idx: 2,
@@ -16493,6 +16619,7 @@ mod tests {
                 location: Some("US".to_owned()),
                 reference_year: Some(2010),
                 annual_supply_or_production_volume: None,
+                declared_annual_volume: None,
             },
         ];
         let exchange = ParsedExchange {
@@ -18716,6 +18843,7 @@ mod tests {
             location: None,
             reference_year: None,
             annual_supply_or_production_volume: None,
+            declared_annual_volume: None,
         };
         let exchange =
             |flow_id, internal_id: &str, flow_version: &str, is_reference| ParsedExchange {

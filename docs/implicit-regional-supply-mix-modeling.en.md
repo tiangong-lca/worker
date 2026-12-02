@@ -25,9 +25,9 @@ checkPaths:
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/signed_flow.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedNote: "Worker #397 reviewed the scoped SCC diagnostic and selected-tier annual-volume eligibility."
 related:
   - AGENTS.md
   - docs/agents/repo-architecture.md
@@ -67,9 +67,9 @@ With no eligible reference exchange, the residual remains open and the snapshot 
 
 **Select the geographic tier first.** A modeler can give an exchange its own supply region through `exchange.location`. Worker uses that location when available and otherwise uses the location of the Process containing the exchange. If neither is usable, the supply region is unspecified. Worker selects the first tier with eligible providers in this order: same subnational area, same country, same region, global, other. Larger volumes in other tiers cannot affect the shares for this exchange. Geographic preference is an assumption about supply. Evidence of actual procurement must come from the study.
 
-**Calculate shares within that tier.** For candidate `i`, a finite positive value read from its annual supply or production volume (`annualSupplyOrProductionVolume`) supplies the raw weight `v_i`. The share is `w_i = v_i / Σv`. Missing, unreadable, nonpositive or nonfinite values receive a weight of `1`, and diagnostics count each fallback. The fallback keeps a candidate in the mix. Its actual production volume remains unknown. If every volume is missing, shares are equal. If some are missing, the fallback weights are normalized together with the observed values.
+**Calculate shares within that tier.** When all candidates provide an eligible annual amount expressed in compatible reference units, normalize their weights by the total. If any amount is missing, unqualified or incompatible, give each member of the tier the same share. A sole selected provider receives the full share. The fallback records incomplete annual evidence.
 
-Interpreting these shares as supply proportions requires comparable units, periods and reporting boundaries. Worker reads the numeric value from the text without converting annual-volume unit suffixes. The unit compatibility check on reference exchanges does not validate the basis of annual-volume figures. A source Process and an aggregate result may both qualify even when they cite production from the same line. Using their shares as market estimates requires checking for overlapping production figures.
+Unit normalization addresses physical comparability. Interpreting the result as a supply proportion also requires comparable reporting periods and boundaries, and a check for overlapping production claims.
 
 ## How supply shares balance an exchange
 

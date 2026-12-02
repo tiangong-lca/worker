@@ -277,6 +277,13 @@ pub enum CompiledProviderFailureReason {
     LineageOverlapRequiresBinding,
 }
 
+/// Reason why a selected annual-volume tier used equal allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnualVolumeFallbackReason {
+    IncompleteAnnualVolumeTier,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledProviderDecision {
     pub consumer_idx: i32,
@@ -296,6 +303,8 @@ pub struct CompiledProviderDecision {
     pub used_equal_fallback: bool,
     #[serde(default)]
     pub volume_fallback_to_one_count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_volume_fallback_reason: Option<AnnualVolumeFallbackReason>,
     #[serde(default)]
     pub geography_tier: Option<CompiledProviderGeographyTier>,
     #[serde(default)]

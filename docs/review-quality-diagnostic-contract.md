@@ -28,9 +28,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-11-20
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: d427c6928a01df3fcae0211acbd078f028bda6b7
-lastReviewedNote: "Worker #315: reviewed bounded claim transport, uncertain-commit reconciliation, unchanged handler fencing and isolated PostgreSQL fault proof."
+lastReviewedNote: "Worker #397. Reviewed compiled-graph volume provenance and the unchanged review diagnostic result schema."
 related:
   - AGENTS.md
   - .docpact/config.yaml

@@ -25,9 +25,9 @@ checkPaths:
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/signed_flow.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
+lastReviewedAt: 2026-12-01
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedNote: "Worker #397 reviewed the scoped SCC diagnostic and selected-tier annual-volume eligibility."
 related:
   - AGENTS.md
   - docs/agents/repo-architecture.md
@@ -68,9 +68,9 @@ Worker 逐笔处理技术系统中的产品流和废物流。一个候选过程�
 
 **先选地域层级。** 建模者可以用 `exchange.location` 为一笔交换指定供应区域。该地点可用时优先采用，缺失或不可用时才用该交换所属过程的所在地；两者均不可用时，供应区域记为未指定。Worker 按同一地方行政区、同一国家、同一区域、全球、其他的顺序，选择第一个有合格候选的层级。选定后，其他层级的年产量再大也不会改变这笔交换的供应份额。这里的地域优先表达的是对供应来源的假设，具体采购地仍需研究证据支持。
 
-**再计算层内份额。** 对选中层级中的候选 `i`，Worker 从其年供应量或年产量字段（`annualSupplyOrProductionVolume`）读取有效的有限正数作为原始权重 `v_i`，并取 `w_i = v_i / Σv`。缺失、无法解析、非正或非有限值使用权重 `1`，诊断记录使用次数。回退值让候选仍能参与分配，其实际年产量仍然未知。全部缺失时各候选均分；部分缺失时，默认权重与已读到的数值一起归一化。
+**再计算层内份额。** 选中层级的所有供应者均有合格年度量时，换算至精确参考单位后按总量归一化。任一候选的年度量缺失、口径不明或量纲不符时，整个层级均分，并记录年度证据不齐。单一候选承接全部需求。
 
-将这些份额解释为供应比例，前提是产量使用可比单位、期间和统计口径。Worker 读取文本中的数值，不根据单位后缀换算年产量。参考交换的单位兼容检查也不验证年产量口径。若原始过程与汇总结果引用同一生产线的产量，二者可共同参与链接；用它们估算市场供应份额时，还须核实所代表的产量是否重叠。
+单位换算解决了物理量的可比性。解释为供应份额时，还要核对产量涵盖的期间、统计边界及不同过程有无重复申报。
 
 ## 供应份额如何平衡一笔交换
 

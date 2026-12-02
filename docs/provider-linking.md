@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedNote: "Worker #397/#398 reviewed the scoped SCC diagnostic, broader annual-volume parsing, and non-blocking incomplete-tier fallback."
 related:
   - docs/provider-linking.en.md
   - AGENTS.md
@@ -84,7 +84,7 @@ Worker 按 `(Flow UUID, resolved version)` 为定量参考交换建立索引。�
 
 1. **供应区域。** 优先使用该笔交换可用的 `exchange.location`，其次使用该过程可用的所在地，两者均不可用时记为未指定。
 2. **地域层级。** 按同一地方行政区、同一国家、同一区域、全球、其他的顺序，取第一个非空层级。跨层级的产量不参与比较。
-3. **年产量。** 从供应者的 `annualSupplyOrProductionVolume` 文本或多语言 `#text` 中读取首个可解析的有限正数作为原始权重。解析器取文本开头由空白分隔的数值，移除其中的逗号；单位后缀不触发换算。缺失、非法、非有限或非正值使用固定权重 `1`。全部回退时层内均分，部分回退时与有效数值一起归一化。诊断记录回退次数。解释份额时须核对单位、期间和统计口径，尤其注意不同 Process 身份可能引用同一份实际产量。
+3. **年产量。** 接受完整的有限正数（含可选空格与科学计数法）、可比物理单位和明确的年度期间。多个非空语言版本须换算到精确 Flow 参考单位后相符。占位文字、未知单位、不兼容量纲及大小写歧义前缀（如 `mJ`/`mWh`/`ML`）不参与权重。选中层级至少有两个候选且全部合格时才按产量比例分配。存在未合格候选时整层均分，在编译决策中记录 `annual_volume_fallback_reason = incomplete_annual_volume_tier`（保持 `used_equal_fallback = false` 以免默认就绪检查因年产量缺失大面积阻断）。单一候选仍承接全部需求。产量统计边界与重复申报仍需查证。
 
 ## 写入矩阵并检查边界
 
@@ -115,7 +115,7 @@ M = I - A
 | --- | --- |
 | 哪一笔量需要平衡？ | 按过程和交换标识找到 Flow UUID、版本和参考单位。用原始方向、数量、参考交换的归一化尺度及产品分配比例核对 `residual_coefficient`。 |
 | 为什么某个过程可选？ | 核对候选的过程版本、参考交换及其系数符号，并查看被排除候选的拒绝原因。未闭合记录的 `required_reference_sign` 给出所需符号。候选的 `model_id`、`model_version` 和来源关系用于追溯。 |
-| 为什么选了这些供应者？ | `candidate_provider_count` 是策略选择前符号匹配的候选过程数，`matched_provider_count` 是实际分到份额的过程数。用 `decision_kind` 区分唯一供应、多候选已解决、多候选未解决和无供应者，用 `resolution_strategy` 确认实际选择方法。再查供应区域来源 `supply_region_source`、选中层级 `geography_tier` 及产量回退次数 `volume_fallback_to_one_count`。 |
+| 为什么选了这些供应者？ | `candidate_provider_count` 是策略选择前符号匹配的候选过程数，`matched_provider_count` 是实际分到份额的过程数。用 `decision_kind` 区分唯一供应、多候选已解决、多候选未解决和无供应者，用 `resolution_strategy` 确认实际选择方法。再查供应区域来源 `supply_region_source`、选中层级 `geography_tier` 及旧字段 `volume_fallback_to_one_count` 记录的不合格产量数。 |
 | 这笔量最终闭合了吗？ | 用每个供应者的 `routing_weight`、`reference_coefficient` 和 `activity_requirement` 核对上文的平衡式。若仍未闭合，查看 `failure_reason` 和本次快照的边界策略。 |
 
 `residual_edges_total` 和 `a_balance_edges_written` 分别统计待平衡边和写入边，旧字段 `input_edges_total` 和 `a_input_edges_written` 用于兼容。诊断导出和就绪报告消费已编译的决策，以便从同一证据解释结果。[矩阵就绪报告](matrix-readiness-report-contract.md)
@@ -147,7 +147,7 @@ M = I - A
 
 ## 快照身份与数据依赖
 
-默认链接策略在构建配置中记为 `provider_lineage_policy = volume-lineage-evidence-v2`。普通快照的数据指纹包含构建配置和所使用的 Model 内容摘要。快照同时记录边界策略和 Flow 身份策略。覆盖率格式为 `snapshot_coverage.v3`，就绪检查输入与报告使用 v2，计算包使用 `tiangong.calculation-bundle.v2`。历史矩阵保留原有选择。复核时读取该快照记录的策略和版本；新计算对已有快照的准入另见[计算身份契约](scope-closure-contract.md#calculation-implementation-identity)。各项配置的当前取值见[快照构建器](../crates/solver-worker/src/bin/snapshot_builder.rs)。
+默认链接策略在构建配置中记为 `provider_lineage_policy = volume-lineage-evidence-v3`。普通快照的数据指纹包含构建配置和所使用的 Model 内容摘要。快照同时记录边界策略和 Flow 身份策略。覆盖率格式为 `snapshot_coverage.v3`，就绪检查输入与报告使用 v2，计算包使用 `tiangong.calculation-bundle.v2`。历史矩阵保留原有选择。复核时读取该快照记录的策略和版本；新计算对已有快照的准入另见[计算身份契约](scope-closure-contract.md#calculation-implementation-identity)。各项配置的当前取值见[快照构建器](../crates/solver-worker/src/bin/snapshot_builder.rs)。
 
 Worker 仅为最终过程依赖集合实际引用的 Flow 版本分配矩阵索引。LCIA 因子只在与基本流轴及适用方向相符时进入表征矩阵 `C`；有效目标必须解析为基本流。相关流属性、单位组、来源和联系人随所需依赖解析。表征因子不参与供应者选择。构建器批量读取相关 Model 版本，缓存嵌套组成关系供候选查询；耗时记录在 `fetch_provider_lineage_sec`。求解时直接使用冻结的稀疏矩阵。
 

@@ -17,9 +17,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder/**
   - crates/solver-worker/tests/provider_impact_cli.rs
   - crates/solver-worker/tests/fixtures/provider_impact_v1/**
-lastReviewedAt: "2026-11-19"
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: "3cba273e5e029fadd62278498116cc27240186de"
-lastReviewedNote: "Worker #288 review corrected ambient online-argument parsing and froze offline source-closure limits. Native provider/matrix semantics, online configuration, numerical fingerprint and ownership boundaries remain unchanged."
+lastReviewedNote: "Worker #397/#398 updated singular-template fixture to volume-lineage-evidence-v3 and reviewed non-blocking annual-volume fallback."
 related:
   - AGENTS.md
   - .docpact/config.yaml
@@ -112,7 +112,7 @@ resolve the exchange using all eligible candidates even when their inventories s
 ### Policy and overlays
 
 V1 retains native `split_by_process_volume`, opposite-sign reference-port
-eligibility, `volume-lineage-evidence-v2`, strict reference normalization and
+eligibility, `volume-lineage-evidence-v3`, strict reference normalization and
 allocation, exact Flow revisions/units and native source-reference policy. Boundary
 is fixed `closed`, self-loop diagnostic cutoff `0.999999`, singular epsilon
 `1e-12`, and no LCIA methods/factors. V1 is not a weighting, provider-binding,

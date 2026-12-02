@@ -15,4 +15,8 @@ pub use service::{
     SolveComputationTiming, SolveOptions, SolveResult, SolverError, SolverService,
     TimedSolveResult,
 };
-pub use validator::{MatrixStats, ValidationReport, ValidationStatus};
+pub use validator::{
+    FeedbackPolicyBand, FeedbackPolicyThresholds, MatrixStats, ProductivityStatus,
+    SccBlockDiagnostic, SccEdge, SccProductivityReport, ValidationReport, ValidationStatus,
+    preflight_scc_productivity,
+};

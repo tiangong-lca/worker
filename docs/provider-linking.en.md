@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedNote: "Worker #397/#398 reviewed the scoped SCC diagnostic, broader annual-volume parsing, and non-blocking incomplete-tier fallback."
 related:
   - docs/provider-linking.md
   - AGENTS.md
@@ -84,7 +84,7 @@ The default `split_by_process_volume` policy applies the same candidate rules du
 
 1. **Supply region.** Use a usable `exchange.location` first, then the location of the Process containing the exchange. If neither is usable, record an unspecified region.
 2. **Geographic tier.** Select the first nonempty tier in this order: same subnational area, same country, same region, global, other. Volumes in other tiers do not compete.
-3. **Annual volume.** Read the first parseable finite positive number from the provider's `annualSupplyOrProductionVolume` text or multilingual `#text` as its raw weight. The parser reads the leading whitespace-delimited token and removes commas. Unit suffixes do not trigger conversion. Missing, invalid, nonfinite or nonpositive values receive a fixed weight of `1`. If all weights fall back to 1, shares are equal. Partial fallbacks are normalized together with valid values. Diagnostics count the fallbacks. Interpreting the shares requires checking units, periods and reporting boundaries, particularly where separate Process identities may cite the same production figure.
+3. **Annual volume.** Accept a complete positive finite amount (including optional whitespace and scientific notation) and compatible physical unit with an explicit annual period. Nonempty language variants must agree after normalization to the exact Flow reference unit. Reject placeholder prose, unknown units, incompatible dimensions, and ambiguous-case SI prefixes (such as `mJ`/`mWh`/`ML`). Use proportional weights only if every member of a selected tier of two or more is eligible. Otherwise use equal weights throughout the selected tier and record `annual_volume_fallback_reason = incomplete_annual_volume_tier` (keeping `used_equal_fallback = false` so default readiness does not block on missing annual volume). A one-provider tier still receives the whole share. Reporting boundaries and duplicated production claims remain interpretation questions.
 
 ## Write the matrix and check the boundary
 
@@ -115,7 +115,7 @@ An unknown policy is an error. For certificate-grade Scope Closure, the database
 | --- | --- |
 | What quantity needs balancing? | Locate the Flow UUID, revision and reference unit using the Process and exchange identifiers. Use the original direction, amount, reference scale and product allocation fraction to check the normalized `residual_coefficient`. |
 | Why is a Process eligible? | Check the candidate Process revision, reference exchange and coefficient sign, and inspect the rejection reason for excluded candidates. An unresolved balance records the sign it needs in `required_reference_sign`. The candidate’s `model_id`, `model_version` and lineage relationships identify its provenance. |
-| Why were these providers selected? | `candidate_provider_count` counts sign-matched Processes before policy selection. `matched_provider_count` counts Processes assigned a share. Use `decision_kind` to distinguish a unique provider, multiple candidates resolved or unresolved, and no provider. Read the method in `resolution_strategy`, then check the `supply_region_source`, selected `geography_tier` and `volume_fallback_to_one_count`. |
+| Why were these providers selected? | `candidate_provider_count` counts sign-matched Processes before policy selection. `matched_provider_count` counts Processes assigned a share. Use `decision_kind` to distinguish a unique provider, multiple candidates resolved or unresolved, and no provider. Read the method in `resolution_strategy`, then check the `supply_region_source`, selected `geography_tier`, `annual_volume_fallback_reason`, and the ineligible candidate count in the compatibility field `volume_fallback_to_one_count`. |
 | Did the exchange balance? | Check the balance equation above using each provider’s `routing_weight`, `reference_coefficient` and `activity_requirement`. For an unresolved exchange, inspect the `failure_reason` and the snapshot boundary policy. |
 
 The `residual_edges_total` and `a_balance_edges_written` counters describe residual and written edges. The historical `input_edges_total` and `a_input_edges_written` fields are compatibility projections. Diagnostic exports and readiness reports use the compiled decisions so their explanations trace back to the same evidence. [Matrix readiness report](matrix-readiness-report-contract.md)
@@ -147,7 +147,7 @@ Under alternative rules Worker first applies `version-exact-lineage-gate-v1`. On
 
 ## Snapshot identity and data dependencies
 
-The default build records `provider_lineage_policy = volume-lineage-evidence-v2`. The ordinary snapshot source fingerprint includes the build configuration and a digest of the Model content used. The snapshot records its boundary and Flow identity policies alongside the linking policy. Coverage uses `snapshot_coverage.v3`, readiness input and report use v2, and the calculation bundle uses `tiangong.calculation-bundle.v2`. Historical matrices retain their original decisions. Inspect the policy and versions recorded in the individual snapshot when interpreting a result. Admission of an existing snapshot for a new computation is covered by the [calculation identity contract](scope-closure-contract.md#calculation-implementation-identity). For current configuration values, see the [snapshot builder](../crates/solver-worker/src/bin/snapshot_builder.rs).
+The default build records `provider_lineage_policy = volume-lineage-evidence-v3`. The ordinary snapshot source fingerprint includes the build configuration and a digest of the Model content used. The snapshot records its boundary and Flow identity policies alongside the linking policy. Coverage uses `snapshot_coverage.v3`, readiness input and report use v2, and the calculation bundle uses `tiangong.calculation-bundle.v2`. Historical matrices retain their original decisions. Inspect the policy and versions recorded in the individual snapshot when interpreting a result. Admission of an existing snapshot for a new computation is covered by the [calculation identity contract](scope-closure-contract.md#calculation-implementation-identity). For current configuration values, see the [snapshot builder](../crates/solver-worker/src/bin/snapshot_builder.rs).
 
 Worker assigns matrix indices only to Flow revisions actually referenced by the final Process closure. LCIA factors enter characterization matrix `C` only when applicable to the biosphere axis and direction. Active targets must resolve to elementary flows. Required flow property, unit group, source and contact dependencies are resolved with them. Characterization factors do not participate in supplier selection. The builder loads relevant Model revisions in batches and caches nested component relationships for candidate lookups. Time is recorded in `fetch_provider_lineage_sec`. The solver uses the frozen sparse matrix.
 

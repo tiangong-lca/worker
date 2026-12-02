@@ -1,7 +1,7 @@
 //! Worker-owned calculation semantics. Other services only store/compare the digest.
 use std::sync::OnceLock;
 
-pub const DEFAULT_PROVIDER_LINEAGE_POLICY: &str = "volume-lineage-evidence-v2";
+pub const DEFAULT_PROVIDER_LINEAGE_POLICY: &str = "volume-lineage-evidence-v3";
 
 #[must_use]
 pub fn descriptor() -> String {
