@@ -237,6 +237,7 @@ pub enum CompiledProviderDecisionKind {
 #[serde(rename_all = "snake_case")]
 pub enum CompiledProviderResolutionStrategy {
     UniqueProvider,
+    ExplicitProvider,
     SelectedModelResult,
     BestProviderStrict,
     SplitByEvidence,
@@ -275,6 +276,10 @@ pub enum CompiledProviderFailureReason {
     ScoreSumNonPositive,
     NoOppositeSignReference,
     LineageOverlapRequiresBinding,
+    ExplicitProviderMissing,
+    ExplicitProviderAmbiguousVersion,
+    ExplicitProviderIncompatiblePort,
+    ExplicitProviderInvalidHint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -29,6 +29,7 @@ checkPaths:
   - docs/frontend-integration.md
   - docs/provider-linking.md
   - docs/provider-linking.en.md
+  - docs/rfc-explicit-provider-and-multi-output.md
   - docs/implicit-regional-supply-mix-modeling.md
   - docs/implicit-regional-supply-mix-modeling.en.md
   - docs/tidas-package-contract.md
@@ -43,9 +44,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-02
-lastReviewedCommit: 202bcb1299b9be8daed513d808cd55a8d78ae4b4
-lastReviewedNote: "Worker #399: reviewed README cache-builder description alignment removing national-carbon branch branding while preserving operator CLI flags and runtime contracts."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hint resolution, multi-output co-product allocation helper, and cross-repo RFC; default signed-flow-balance-v1, tidas-reference-allocation-v5, and ownership boundaries remain unchanged."
 related:
   - .docpact/config.yaml
   - docs/agents/repo-validation.md
@@ -93,6 +94,7 @@ Start here when the task may change what the compute stack does.
 | `docs/frontend-integration.md` | frontend-facing solve/result interaction contract | edge auth implementation or solver internals |
 | `docs/provider-impact-diagnostic-contract.md` | frozen candidate overlays, provider changes and matrix-only reports | online census and write authorization |
 | `docs/provider-linking.md` / `docs/provider-linking.en.md` | current provider-link runtime decision order, default provider rule, candidate eligibility, and diagnostics contract | modeling rationale for regional supply mix |
+| `docs/rfc-explicit-provider-and-multi-output.md` | cross-repo RFC for exchange-level explicit `defaultProvider` rollout and multi-output co-product matrix-axis vs materialization trade-offs | active default runtime contract |
 | `docs/implicit-regional-supply-mix-modeling.md` / `docs/implicit-regional-supply-mix-modeling.en.md` | Chinese and English modeling basis for implicit regional supply mix, exchange-location supply-region anchors, and annual-volume provider share semantics | implementation checklist or consumer API contract |
 | `docs/tidas-package-contract.md` | package-worker async import/export contract | generic solver runtime or branch policy truth |
 

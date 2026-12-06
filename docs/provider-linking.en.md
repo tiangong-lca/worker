@@ -23,11 +23,12 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
-lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: added opt-in explicit defaultProvider resolution primitives, multi-output co-product allocation helper, and cross-repo RFC link while preserving default signed-flow-balance-v1 and tidas-reference-allocation-v5 runtime behavior."
 related:
   - docs/provider-linking.md
+  - docs/rfc-explicit-provider-and-multi-output.md
   - AGENTS.md
   - docs/implicit-regional-supply-mix-modeling.md
   - docs/implicit-regional-supply-mix-modeling.en.md
@@ -36,7 +37,7 @@ related:
 
 # Provider linking runtime contract
 
-[中文](provider-linking.md) · [Modeling an implicit regional supply mix](implicit-regional-supply-mix-modeling.en.md)
+[中文](provider-linking.md) · [Modeling an implicit regional supply mix](implicit-regional-supply-mix-modeling.en.md) · [RFC: Explicit defaultProvider & multi-output resolution](rfc-explicit-provider-and-multi-output.md)
 
 Worker links technosphere exchanges when building a snapshot and records the activity requirements between processes in matrix `A`. The solver uses the frozen matrix. In a primary Model result, internal deliveries specified in the graph have already canceled against consumption, and the inventories of the connected processes already contribute to the result. The following rules apply to exchanges at the result boundary that still need supply or treatment. They also apply to open exchanges in ordinary Processes.
 
@@ -152,3 +153,5 @@ The default build records `provider_lineage_policy = volume-lineage-evidence-v2`
 Worker assigns matrix indices only to Flow revisions actually referenced by the final Process closure. LCIA factors enter characterization matrix `C` only when applicable to the biosphere axis and direction. Active targets must resolve to elementary flows. Required flow property, unit group, source and contact dependencies are resolved with them. Characterization factors do not participate in supplier selection. The builder loads relevant Model revisions in batches and caches nested component relationships for candidate lookups. Time is recorded in `fetch_provider_lineage_sec`. The solver uses the frozen sparse matrix.
 
 Allocation has its own version constraints. New calculations using `tidas-reference-allocation-v5` check the stored allocation marker. Both certificate scope and the frozen data snapshot must declare compatible versions. Deployment requires the corresponding Database and Edge producers of this marker. Historical allocation artifacts remain decodable and readable.
+
+Worker also stages strictly opt-in primitives for exchange-level `common:other -> tiangong:defaultProvider` linking (disabled by default under `signed-flow-balance-v1`) and multi-output co-product conservation checks (`resolve_all_co_product_allocations`). Default snapshot compilation and contract descriptors remain unchanged until the cross-repository schema, database, and axis prerequisites documented in the [Explicit defaultProvider and multi-output RFC](rfc-explicit-provider-and-multi-output.md) are completed.
