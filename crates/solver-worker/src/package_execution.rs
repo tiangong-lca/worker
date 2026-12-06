@@ -3119,7 +3119,7 @@ fn parse_folder_package_entries<R: Read + Seek>(
             if file.is_dir() {
                 continue;
             }
-            file.name().to_owned()
+            file.name()?.into_owned()
         };
 
         if file_path == "manifest.json"

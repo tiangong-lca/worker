@@ -45,7 +45,7 @@ checkPaths:
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
 lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedCommit: ed31ff68b81c70f9d7469695859da010f2f456b8
 lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hint resolution, multi-output co-product allocation helper, and cross-repo RFC; default signed-flow-balance-v1, tidas-reference-allocation-v5, and ownership boundaries remain unchanged."
 related:
   - .docpact/config.yaml
