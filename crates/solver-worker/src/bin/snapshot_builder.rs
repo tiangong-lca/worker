@@ -433,6 +433,19 @@ fn parse_exchange_direction(value: Option<&str>) -> Option<ExchangeDirection> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplicitProviderHint {
+    process_id: Uuid,
+    process_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplicitProviderResolution {
+    NotApplicable,
+    Resolved(i32),
+    Failed(CompiledProviderFailureReason),
+}
+
 #[derive(Debug, Clone)]
 struct ParsedExchange {
     process_idx: i32,
@@ -450,6 +463,8 @@ struct ParsedExchange {
     allocation_fraction: f64,
     allocation_target_internal_id: String,
     location: Option<String>,
+    explicit_provider: Option<ExplicitProviderHint>,
+    explicit_provider_malformed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4841,6 +4856,8 @@ fn parse_process_chunk(
             }
         }
 
+        let (explicit_provider, explicit_provider_malformed) =
+            parse_exchange_explicit_provider_hint(ex);
         local_exchanges.push(ParsedExchange {
             process_idx,
             flow_id,
@@ -4857,6 +4874,8 @@ fn parse_process_chunk(
             allocation_fraction,
             allocation_target_internal_id: reference_internal_id.clone(),
             location: parse_exchange_location(ex),
+            explicit_provider,
+            explicit_provider_malformed,
         });
         local_flow_ids.insert(flow_id);
     }
@@ -4938,6 +4957,69 @@ struct CompiledBalanceBatch {
     matching_stats: CompiledMatchingStats,
 }
 
+fn resolve_exchange_provider_with_hint(
+    exchange: &ParsedExchange,
+    candidate_ports: Option<&[ReferencePortCandidate]>,
+    residual_coefficient: f64,
+    process_meta: &[ProcessMeta],
+    allow_explicit_provider_hints: bool,
+) -> ExplicitProviderResolution {
+    if !allow_explicit_provider_hints {
+        return ExplicitProviderResolution::NotApplicable;
+    }
+    if exchange.explicit_provider_malformed {
+        return ExplicitProviderResolution::Failed(
+            CompiledProviderFailureReason::ExplicitProviderInvalidHint,
+        );
+    }
+    let Some(hint) = exchange.explicit_provider.as_ref() else {
+        return ExplicitProviderResolution::NotApplicable;
+    };
+
+    let matching_processes = process_meta
+        .iter()
+        .filter(|meta| {
+            meta.process_id == hint.process_id
+                && hint
+                    .process_version
+                    .as_deref()
+                    .is_none_or(|version| meta.process_version.trim() == version)
+        })
+        .collect::<Vec<_>>();
+
+    if matching_processes.is_empty() {
+        return ExplicitProviderResolution::Failed(
+            CompiledProviderFailureReason::ExplicitProviderMissing,
+        );
+    }
+    if matching_processes.len() > 1 {
+        return ExplicitProviderResolution::Failed(
+            CompiledProviderFailureReason::ExplicitProviderAmbiguousVersion,
+        );
+    }
+
+    let target_idx = matching_processes[0].process_idx;
+    let exchange_flow_identity = flow_link_identity(exchange);
+    let has_opposite_sign_port = candidate_ports.is_some_and(|ports| {
+        ports.iter().any(|candidate| {
+            candidate.process_idx == target_idx
+                && candidate.flow_id == exchange_flow_identity.flow_id
+                && candidate.flow_version == exchange_flow_identity.flow_version
+                && candidate.coefficient.is_finite()
+                && candidate.coefficient != 0.0
+                && candidate.coefficient.signum() != residual_coefficient.signum()
+        })
+    });
+
+    if has_opposite_sign_port {
+        ExplicitProviderResolution::Resolved(target_idx)
+    } else {
+        ExplicitProviderResolution::Failed(
+            CompiledProviderFailureReason::ExplicitProviderIncompatiblePort,
+        )
+    }
+}
+
 fn compile_signed_flow_balances(
     exchanges: &[ParsedExchange],
     flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
@@ -4946,6 +5028,28 @@ fn compile_signed_flow_balances(
     compiled_processes: &[CompiledProcess],
     provider_rule: ProviderRule,
     provider_lineage: &ProviderLineageIndex,
+) -> anyhow::Result<CompiledBalanceBatch> {
+    compile_signed_flow_balances_with_options(
+        exchanges,
+        flow_space_by_identity,
+        reference_port_map,
+        process_meta,
+        compiled_processes,
+        provider_rule,
+        provider_lineage,
+        false,
+    )
+}
+
+fn compile_signed_flow_balances_with_options(
+    exchanges: &[ParsedExchange],
+    flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
+    reference_port_map: &ReferencePortMap,
+    process_meta: &[ProcessMeta],
+    compiled_processes: &[CompiledProcess],
+    provider_rule: ProviderRule,
+    provider_lineage: &ProviderLineageIndex,
+    allow_explicit_provider_hints: bool,
 ) -> anyhow::Result<CompiledBalanceBatch> {
     let mut batch = CompiledBalanceBatch::default();
     for exchange in exchanges {
@@ -4964,25 +5068,8 @@ fn compile_signed_flow_balances(
         let candidate_ports = reference_port_map.get(&flow_link_identity(exchange));
         let balancing_processes =
             eligible_balancing_process_indices(candidate_ports, residual_coefficient);
-        let gate = apply_provider_lineage_gate(
-            provider_rule,
-            &balancing_processes,
-            process_meta,
-            provider_lineage,
-        )?;
         let mut candidates =
             compiled_balance_candidates(candidate_ports, process_meta, residual_coefficient)?;
-        for candidate in &mut candidates {
-            candidate.lineage_relationships = gate
-                .relationships_by_provider
-                .get(&candidate.provider_idx)
-                .map(|items| items.iter().copied().collect())
-                .unwrap_or_default();
-            candidate.lineage_rejection_reason = gate
-                .rejection_by_provider
-                .get(&candidate.provider_idx)
-                .copied();
-        }
         let candidate_count = i32::try_from(balancing_processes.len())
             .map_err(|_| anyhow::anyhow!("balance candidate count overflow"))?;
 
@@ -4994,77 +5081,40 @@ fn compile_signed_flow_balances(
             volume_fallback_to_one_count,
             geography_tier,
             allocations,
-        ) = if gate.unresolved {
-            batch.matching_stats.matched_multi_provider += 1;
-            batch.matching_stats.matched_multi_unresolved += 1;
-            (
-                CompiledProviderDecisionKind::MultiUnresolved,
-                None,
-                Some(CompiledProviderFailureReason::LineageOverlapRequiresBinding),
-                false,
-                0,
-                None,
-                Vec::new(),
-            )
-        } else if gate.providers.len() == 1 {
-            batch.matching_stats.matched_unique_provider += 1;
-            let balancing_process_idx = gate.providers[0];
-            let balancing_meta = process_meta_for_idx(process_meta, balancing_process_idx)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("missing balancing process meta idx={balancing_process_idx}")
-                })?;
-            (
-                CompiledProviderDecisionKind::UniqueProvider,
-                Some(if gate.selected_model_result.is_some() {
-                    CompiledProviderResolutionStrategy::SelectedModelResult
-                } else {
-                    CompiledProviderResolutionStrategy::UniqueProvider
-                }),
-                None,
-                false,
-                0,
-                Some(provider_geography_tier(
-                    supply_region_anchor.location.as_deref(),
-                    balancing_meta.location.as_deref(),
-                )),
-                vec![CompiledProviderAllocation {
-                    provider_idx: balancing_process_idx,
-                    weight: 1.0,
-                }],
-            )
-        } else if gate.providers.len() > 1 {
-            batch.matching_stats.matched_multi_provider += 1;
-            match resolve_multi_provider(provider_rule, exchange, &gate.providers, process_meta)? {
-                MultiProviderDecision::Resolved(mut resolution) => {
-                    batch.matching_stats.matched_multi_resolved += 1;
-                    if resolution.used_equal_fallback {
-                        batch.matching_stats.matched_multi_fallback_equal += 1;
-                    }
-                    if resolution.geography_tier.is_none() {
-                        resolution.geography_tier = best_geography_tier_for_allocations(
-                            supply_region_anchor.location.as_deref(),
-                            &resolution.allocations,
-                            process_meta,
-                        )?;
-                    }
-                    (
-                        CompiledProviderDecisionKind::MultiResolved,
-                        Some(resolution.resolution_strategy),
-                        None,
-                        resolution.used_equal_fallback,
-                        resolution.volume_fallback_to_one_count,
-                        resolution.geography_tier,
-                        resolution
-                            .allocations
-                            .into_iter()
-                            .map(|(provider_idx, weight)| CompiledProviderAllocation {
-                                provider_idx,
-                                weight,
-                            })
-                            .collect(),
-                    )
-                }
-                MultiProviderDecision::Unresolved(reason) => {
+        ) = match resolve_exchange_provider_with_hint(
+            exchange,
+            candidate_ports.map(Vec::as_slice),
+            residual_coefficient,
+            process_meta,
+            allow_explicit_provider_hints,
+        ) {
+            ExplicitProviderResolution::Resolved(balancing_process_idx) => {
+                batch.matching_stats.matched_unique_provider += 1;
+                let balancing_meta = process_meta_for_idx(process_meta, balancing_process_idx)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "missing balancing process meta idx={balancing_process_idx}"
+                        )
+                    })?;
+                (
+                    CompiledProviderDecisionKind::UniqueProvider,
+                    Some(CompiledProviderResolutionStrategy::ExplicitProvider),
+                    None,
+                    false,
+                    0,
+                    Some(provider_geography_tier(
+                        supply_region_anchor.location.as_deref(),
+                        balancing_meta.location.as_deref(),
+                    )),
+                    vec![CompiledProviderAllocation {
+                        provider_idx: balancing_process_idx,
+                        weight: 1.0,
+                    }],
+                )
+            }
+            ExplicitProviderResolution::Failed(reason) => {
+                if reason == CompiledProviderFailureReason::ExplicitProviderAmbiguousVersion {
+                    batch.matching_stats.matched_multi_provider += 1;
                     batch.matching_stats.matched_multi_unresolved += 1;
                     (
                         CompiledProviderDecisionKind::MultiUnresolved,
@@ -5075,19 +5125,141 @@ fn compile_signed_flow_balances(
                         None,
                         Vec::new(),
                     )
+                } else {
+                    batch.matching_stats.unmatched_no_provider += 1;
+                    (
+                        CompiledProviderDecisionKind::NoProvider,
+                        None,
+                        Some(reason),
+                        false,
+                        0,
+                        None,
+                        Vec::new(),
+                    )
                 }
             }
-        } else {
-            batch.matching_stats.unmatched_no_provider += 1;
-            (
-                CompiledProviderDecisionKind::NoProvider,
-                None,
-                Some(no_balancing_reference_failure_reason(candidate_ports)),
-                false,
-                0,
-                None,
-                Vec::new(),
-            )
+            ExplicitProviderResolution::NotApplicable => {
+                let gate = apply_provider_lineage_gate(
+                    provider_rule,
+                    &balancing_processes,
+                    process_meta,
+                    provider_lineage,
+                )?;
+                for candidate in &mut candidates {
+                    candidate.lineage_relationships = gate
+                        .relationships_by_provider
+                        .get(&candidate.provider_idx)
+                        .map(|items| items.iter().copied().collect())
+                        .unwrap_or_default();
+                    candidate.lineage_rejection_reason = gate
+                        .rejection_by_provider
+                        .get(&candidate.provider_idx)
+                        .copied();
+                }
+
+                if gate.unresolved {
+                    batch.matching_stats.matched_multi_provider += 1;
+                    batch.matching_stats.matched_multi_unresolved += 1;
+                    (
+                        CompiledProviderDecisionKind::MultiUnresolved,
+                        None,
+                        Some(CompiledProviderFailureReason::LineageOverlapRequiresBinding),
+                        false,
+                        0,
+                        None,
+                        Vec::new(),
+                    )
+                } else if gate.providers.len() == 1 {
+                    batch.matching_stats.matched_unique_provider += 1;
+                    let balancing_process_idx = gate.providers[0];
+                    let balancing_meta = process_meta_for_idx(process_meta, balancing_process_idx)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing balancing process meta idx={balancing_process_idx}"
+                            )
+                        })?;
+                    (
+                        CompiledProviderDecisionKind::UniqueProvider,
+                        Some(if gate.selected_model_result.is_some() {
+                            CompiledProviderResolutionStrategy::SelectedModelResult
+                        } else {
+                            CompiledProviderResolutionStrategy::UniqueProvider
+                        }),
+                        None,
+                        false,
+                        0,
+                        Some(provider_geography_tier(
+                            supply_region_anchor.location.as_deref(),
+                            balancing_meta.location.as_deref(),
+                        )),
+                        vec![CompiledProviderAllocation {
+                            provider_idx: balancing_process_idx,
+                            weight: 1.0,
+                        }],
+                    )
+                } else if gate.providers.len() > 1 {
+                    batch.matching_stats.matched_multi_provider += 1;
+                    match resolve_multi_provider(
+                        provider_rule,
+                        exchange,
+                        &gate.providers,
+                        process_meta,
+                    )? {
+                        MultiProviderDecision::Resolved(mut resolution) => {
+                            batch.matching_stats.matched_multi_resolved += 1;
+                            if resolution.used_equal_fallback {
+                                batch.matching_stats.matched_multi_fallback_equal += 1;
+                            }
+                            if resolution.geography_tier.is_none() {
+                                resolution.geography_tier = best_geography_tier_for_allocations(
+                                    supply_region_anchor.location.as_deref(),
+                                    &resolution.allocations,
+                                    process_meta,
+                                )?;
+                            }
+                            (
+                                CompiledProviderDecisionKind::MultiResolved,
+                                Some(resolution.resolution_strategy),
+                                None,
+                                resolution.used_equal_fallback,
+                                resolution.volume_fallback_to_one_count,
+                                resolution.geography_tier,
+                                resolution
+                                    .allocations
+                                    .into_iter()
+                                    .map(|(provider_idx, weight)| CompiledProviderAllocation {
+                                        provider_idx,
+                                        weight,
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        MultiProviderDecision::Unresolved(reason) => {
+                            batch.matching_stats.matched_multi_unresolved += 1;
+                            (
+                                CompiledProviderDecisionKind::MultiUnresolved,
+                                None,
+                                Some(reason),
+                                false,
+                                0,
+                                None,
+                                Vec::new(),
+                            )
+                        }
+                    }
+                } else {
+                    batch.matching_stats.unmatched_no_provider += 1;
+                    (
+                        CompiledProviderDecisionKind::NoProvider,
+                        None,
+                        Some(no_balancing_reference_failure_reason(candidate_ports)),
+                        false,
+                        0,
+                        None,
+                        Vec::new(),
+                    )
+                }
+            }
         };
 
         batch.decisions.push(CompiledProviderDecision {
@@ -7329,6 +7501,7 @@ fn provider_resolution_strategy_label(
 ) -> &'static str {
     match strategy {
         CompiledProviderResolutionStrategy::UniqueProvider => "unique_provider",
+        CompiledProviderResolutionStrategy::ExplicitProvider => "explicit_provider",
         CompiledProviderResolutionStrategy::SelectedModelResult => "selected_model_result",
         CompiledProviderResolutionStrategy::BestProviderStrict => "best_provider_strict",
         CompiledProviderResolutionStrategy::SplitByEvidence => "split_by_evidence",
@@ -7370,6 +7543,16 @@ fn provider_failure_reason_label(reason: CompiledProviderFailureReason) -> &'sta
         CompiledProviderFailureReason::NoOppositeSignReference => "no_opposite_sign_reference",
         CompiledProviderFailureReason::LineageOverlapRequiresBinding => {
             "lineage_overlap_requires_binding"
+        }
+        CompiledProviderFailureReason::ExplicitProviderMissing => "explicit_provider_missing",
+        CompiledProviderFailureReason::ExplicitProviderAmbiguousVersion => {
+            "explicit_provider_ambiguous_version"
+        }
+        CompiledProviderFailureReason::ExplicitProviderIncompatiblePort => {
+            "explicit_provider_incompatible_port"
+        }
+        CompiledProviderFailureReason::ExplicitProviderInvalidHint => {
+            "explicit_provider_invalid_hint"
         }
     }
 }
@@ -7474,6 +7657,34 @@ fn resolve_process_selection(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_process_selection_with_flow_versions(
+    candidate_processes: Vec<ProcessRow>,
+    all_states: bool,
+    state_codes: &[i32],
+    include_user_id: Option<Uuid>,
+    request_roots: &[RequestRootProcess],
+    provider_rule: ProviderRule,
+    process_limit: usize,
+    flow_space_by_identity: Option<&HashMap<FlowLinkIdentity, CompiledFlowSpace>>,
+    resolved_flow_meta: Option<&ResolvedFlowMetadata>,
+    provider_lineage: &ProviderLineageIndex,
+) -> anyhow::Result<ResolvedProcessSelection> {
+    resolve_process_selection_with_options(
+        candidate_processes,
+        all_states,
+        state_codes,
+        include_user_id,
+        request_roots,
+        provider_rule,
+        process_limit,
+        flow_space_by_identity,
+        resolved_flow_meta,
+        provider_lineage,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_process_selection_with_options(
     mut candidate_processes: Vec<ProcessRow>,
     all_states: bool,
     state_codes: &[i32],
@@ -7484,6 +7695,7 @@ fn resolve_process_selection_with_flow_versions(
     flow_space_by_identity: Option<&HashMap<FlowLinkIdentity, CompiledFlowSpace>>,
     resolved_flow_meta: Option<&ResolvedFlowMetadata>,
     provider_lineage: &ProviderLineageIndex,
+    allow_explicit_provider_hints: bool,
 ) -> anyhow::Result<ResolvedProcessSelection> {
     if request_roots.is_empty() {
         if process_limit > 0 && candidate_processes.len() > process_limit {
@@ -7648,29 +7860,46 @@ fn resolve_process_selection_with_flow_versions(
                 continue;
             };
             let reference_ports = reference_port_map.get(&flow_link_identity(exchange));
-            let providers =
-                eligible_balancing_process_indices(reference_ports, residual_coefficient);
-            let providers = apply_provider_lineage_gate(
-                provider_rule,
-                &providers,
+            let next_indices = match resolve_exchange_provider_with_hint(
+                exchange,
+                reference_ports.map(Vec::as_slice),
+                residual_coefficient,
                 &process_meta,
-                provider_lineage,
-            )?
-            .providers;
-            let provider_cnt = providers.len();
-            let next_indices = if provider_cnt == 1 {
-                providers
-            } else if provider_cnt > 1 {
-                match resolve_multi_provider(provider_rule, exchange, &providers, &process_meta)? {
-                    MultiProviderDecision::Resolved(resolution) => resolution
-                        .allocations
-                        .into_iter()
-                        .map(|(provider_idx, _weight)| provider_idx)
-                        .collect::<Vec<_>>(),
-                    MultiProviderDecision::Unresolved(_) => Vec::new(),
+                allow_explicit_provider_hints,
+            ) {
+                ExplicitProviderResolution::Resolved(provider_idx) => vec![provider_idx],
+                ExplicitProviderResolution::Failed(_) => Vec::new(),
+                ExplicitProviderResolution::NotApplicable => {
+                    let providers =
+                        eligible_balancing_process_indices(reference_ports, residual_coefficient);
+                    let providers = apply_provider_lineage_gate(
+                        provider_rule,
+                        &providers,
+                        &process_meta,
+                        provider_lineage,
+                    )?
+                    .providers;
+                    let provider_cnt = providers.len();
+                    if provider_cnt == 1 {
+                        providers
+                    } else if provider_cnt > 1 {
+                        match resolve_multi_provider(
+                            provider_rule,
+                            exchange,
+                            &providers,
+                            &process_meta,
+                        )? {
+                            MultiProviderDecision::Resolved(resolution) => resolution
+                                .allocations
+                                .into_iter()
+                                .map(|(provider_idx, _weight)| provider_idx)
+                                .collect::<Vec<_>>(),
+                            MultiProviderDecision::Unresolved(_) => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
                 }
-            } else {
-                Vec::new()
             };
             for provider_idx in next_indices {
                 if selected.insert(provider_idx) {
@@ -10193,6 +10422,79 @@ fn parse_exchange_location(exchange_json: &Value) -> Option<String> {
         .and_then(parse_location_string_value)
 }
 
+fn parse_exchange_explicit_provider_hint(
+    exchange_json: &Value,
+) -> (Option<ExplicitProviderHint>, bool) {
+    let Some(other) = exchange_json.get("common:other") else {
+        return (None, false);
+    };
+    let Some(other_obj) = other.as_object() else {
+        return (None, false);
+    };
+    let Some(raw_hint) = other_obj.get("tiangong:defaultProvider") else {
+        return (None, false);
+    };
+    let Some(hint_obj) = raw_hint.as_object() else {
+        return (None, true);
+    };
+
+    let raw_attr_id = hint_obj.get("@refObjectId");
+    let raw_plain_id = hint_obj.get("refObjectId");
+    let parsed_id = match (raw_attr_id, raw_plain_id) {
+        (Some(attr), Some(plain)) => {
+            let Some(attr_text) = attr.as_str().map(str::trim) else {
+                return (None, true);
+            };
+            let Some(plain_text) = plain.as_str().map(str::trim) else {
+                return (None, true);
+            };
+            if attr_text != plain_text {
+                return (None, true);
+            }
+            Uuid::parse_str(attr_text).ok()
+        }
+        (Some(val), None) | (None, Some(val)) => val
+            .as_str()
+            .map(str::trim)
+            .and_then(|text| Uuid::parse_str(text).ok()),
+        (None, None) => None,
+    };
+    let Some(process_id) = parsed_id else {
+        return (None, true);
+    };
+
+    let parse_optional_version = |value: Option<&Value>| -> Result<Option<String>, ()> {
+        match value {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            }
+            Some(_) => Err(()),
+        }
+    };
+    let Ok(attr_version) = parse_optional_version(hint_obj.get("@version")) else {
+        return (None, true);
+    };
+    let Ok(plain_version) = parse_optional_version(hint_obj.get("version")) else {
+        return (None, true);
+    };
+    let process_version = match (attr_version, plain_version) {
+        (Some(attr), Some(plain)) if attr != plain => return (None, true),
+        (Some(attr), _) => Some(attr),
+        (None, Some(plain)) => Some(plain),
+        (None, None) => None,
+    };
+
+    (
+        Some(ExplicitProviderHint {
+            process_id,
+            process_version,
+        }),
+        false,
+    )
+}
+
 fn parse_location_string_value(value: &Value) -> Option<String> {
     match value {
         Value::Array(items) => items.iter().find_map(parse_location_string_value),
@@ -12137,6 +12439,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "dependent-reference".to_owned(),
             location: Some("GLO".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let compile_reference = |direction: ExchangeDirection, raw_amount: f64| {
@@ -12158,6 +12462,8 @@ mod tests {
                 allocation_fraction: 1.0,
                 allocation_target_internal_id: "reference".to_owned(),
                 location: Some("GLO".to_owned()),
+                explicit_provider: None,
+                explicit_provider_malformed: false,
             };
             let identity = super::flow_link_identity(&reference);
             let mut ports = HashMap::from([(
@@ -12296,6 +12602,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: Some("GLO".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
         let residual = ParsedExchange {
             process_idx: 0,
@@ -12313,6 +12621,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: Some("GLO".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
         let identity = super::flow_link_identity(&reference);
         let ports = HashMap::from([(
@@ -12484,6 +12794,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "1".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
         let mut selected = super::ResolvedFlowMetadata::default();
         selected
@@ -12539,6 +12851,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
         let requests = super::collect_exchange_flow_reference_requests(&[
             exchange(shared_flow_id, "01.00.000", "historical"),
@@ -15254,6 +15568,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15313,6 +15629,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15358,6 +15676,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15405,6 +15725,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: Some("GLO".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15450,6 +15772,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15494,6 +15818,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: Some("CN".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -15541,6 +15867,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: Some("not-a-location".to_owned()),
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -16224,6 +16552,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -16300,6 +16630,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let resolution = resolve_multi_provider(
@@ -16370,6 +16702,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let decision = resolve_multi_provider(
@@ -16442,6 +16776,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let decision = resolve_multi_provider(
@@ -16511,6 +16847,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "reference".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         let decision = resolve_multi_provider(
@@ -16811,6 +17149,8 @@ mod tests {
             allocation_fraction: 1.0,
             allocation_target_internal_id: "1".to_owned(),
             location: None,
+            explicit_provider: None,
+            explicit_provider_malformed: false,
         };
 
         for space in [
@@ -17235,6 +17575,8 @@ mod tests {
                 allocation_fraction: if amount == Some(0.0) { 0.0 } else { 1.0 },
                 allocation_target_internal_id: "1".to_owned(),
                 location: None,
+                explicit_provider: None,
+                explicit_provider_malformed: false,
             };
         let exchanges = [
             parsed_exchange(ExchangeDirection::Input, Some(2.0), "nonzero-input"),
@@ -18734,6 +19076,8 @@ mod tests {
                 allocation_fraction: 1.0,
                 allocation_target_internal_id: "0".to_owned(),
                 location: None,
+                explicit_provider: None,
+                explicit_provider_malformed: false,
             };
         let exchanges = vec![
             exchange(product_flow_id, "0", "01.01.001", true),
@@ -19157,6 +19501,929 @@ mod tests {
             factors
                 .iter()
                 .all(|method| !method.factors_by_flow_direction.is_empty())
+        );
+    }
+
+    #[test]
+    fn parse_process_chunk_parses_explicit_default_provider_hint_variants_and_ignores_malformed() {
+        let ref_flow = Uuid::new_v4();
+        let input_flow_a = Uuid::new_v4();
+        let input_flow_b = Uuid::new_v4();
+        let input_flow_c = Uuid::new_v4();
+        let input_flow_d = Uuid::new_v4();
+        let input_flow_e = Uuid::new_v4();
+        let provider_a = Uuid::new_v4();
+        let provider_b = Uuid::new_v4();
+        let provider_c = Uuid::new_v4();
+
+        let process = ProcessRow {
+            id: Uuid::new_v4(),
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": "Output",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": ref_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "1"
+                            },
+                            {
+                                "@dataSetInternalID": "2",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": input_flow_a,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "2",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": format!("  {provider_a}  "),
+                                        "@version": " 01.02.000 "
+                                    }
+                                }
+                            },
+                            {
+                                "@dataSetInternalID": "3",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": input_flow_b,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "3",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "refObjectId": provider_b.to_string(),
+                                        "version": "02.00.000"
+                                    }
+                                }
+                            },
+                            {
+                                "@dataSetInternalID": "4",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": input_flow_c,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "4",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": provider_c.to_string()
+                                    }
+                                }
+                            },
+                            {
+                                "@dataSetInternalID": "5",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": input_flow_d,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "5",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": "not-a-uuid"
+                                    }
+                                }
+                            },
+                            {
+                                "@dataSetInternalID": "6",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": input_flow_e,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "6",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": provider_c.to_string(),
+                                        "@version": 123
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let (_, exchanges, _, _, _) = super::parse_process_chunk(
+            &process,
+            0,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+        )
+        .expect("default parsing tolerates valid and malformed explicit provider hints");
+
+        assert_eq!(exchanges[0].explicit_provider, None);
+        assert!(!exchanges[0].explicit_provider_malformed);
+        assert_eq!(
+            exchanges[1].explicit_provider,
+            Some(super::ExplicitProviderHint {
+                process_id: provider_a,
+                process_version: Some("01.02.000".to_owned()),
+            })
+        );
+        assert!(!exchanges[1].explicit_provider_malformed);
+        assert_eq!(
+            exchanges[2].explicit_provider,
+            Some(super::ExplicitProviderHint {
+                process_id: provider_b,
+                process_version: Some("02.00.000".to_owned()),
+            })
+        );
+        assert!(!exchanges[2].explicit_provider_malformed);
+        assert_eq!(
+            exchanges[3].explicit_provider,
+            Some(super::ExplicitProviderHint {
+                process_id: provider_c,
+                process_version: None,
+            })
+        );
+        assert!(!exchanges[3].explicit_provider_malformed);
+        assert_eq!(exchanges[4].explicit_provider, None);
+        assert!(exchanges[4].explicit_provider_malformed);
+        assert_eq!(exchanges[5].explicit_provider, None);
+        assert!(exchanges[5].explicit_provider_malformed);
+    }
+
+    #[test]
+    fn explicit_provider_hint_opt_in_deterministically_selects_exact_provider_with_unit_weight() {
+        let consumer_ref_flow = Uuid::new_v4();
+        let shared_flow = Uuid::new_v4();
+        let consumer_id = Uuid::new_v4();
+        let competing_provider_id = Uuid::new_v4();
+        let pinned_provider_id = Uuid::new_v4();
+
+        let make_provider_row =
+            |id: Uuid, version: &str, location: &str, volume: &str| ProcessRow {
+                id,
+                version: version.to_owned(),
+                model_id: None,
+                model_version: None,
+                user_id: None,
+                state_code: 100,
+                team_id: None,
+                review_id: None,
+                modified_at: None,
+                json: json!({
+                    "processDataSet": {
+                        "processInformation": {
+                            "geography": {
+                                "locationOfOperationSupplyOrProduction": { "@location": location }
+                            },
+                            "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                        },
+                        "modellingAndValidation": {
+                            "LCIMethodAndAllocation": {},
+                            "dataSourcesTreatmentAndRepresentativeness": {
+                                "annualSupplyOrProductionVolume": volume
+                            }
+                        },
+                        "exchanges": {
+                            "exchange": [
+                                {
+                                    "@dataSetInternalID": "1",
+                                    "exchangeDirection": "Output",
+                                    "referenceToFlowDataSet": {
+                                        "@refObjectId": shared_flow,
+                                        "@version": "01.00.000"
+                                    },
+                                    "resultingAmount": "1"
+                                }
+                            ]
+                        }
+                    }
+                }),
+            };
+
+        let consumer_row = ProcessRow {
+            id: consumer_id,
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "geography": {
+                            "locationOfOperationSupplyOrProduction": { "@location": "US" }
+                        },
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": "Output",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": consumer_ref_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "1"
+                            },
+                            {
+                                "@dataSetInternalID": "2",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": shared_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "4",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": pinned_provider_id.to_string(),
+                                        "@version": "01.00.000"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let competing_provider = make_provider_row(competing_provider_id, "01.00.000", "US", "900");
+        let pinned_provider = make_provider_row(pinned_provider_id, "01.00.000", "GLO", "100");
+        let rows = vec![consumer_row.clone(), competing_provider, pinned_provider];
+
+        let mut process_meta = Vec::new();
+        let mut all_exchanges = Vec::new();
+        let mut reference_port_map: super::ReferencePortMap = HashMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let process_idx = i32::try_from(idx).expect("idx");
+            let (meta, exchanges, _, _, _) = super::parse_process_chunk(
+                row,
+                process_idx,
+                NormalizationMode::Strict,
+                AllocationMode::Strict,
+            )
+            .expect("parse process");
+            for ex in &exchanges {
+                if ex.is_reference_exchange {
+                    reference_port_map
+                        .entry(super::flow_link_identity(ex))
+                        .or_default()
+                        .push(
+                            super::reference_port_candidate_from_exchange(ex)
+                                .expect("reference port"),
+                        );
+                }
+            }
+            process_meta.push(meta);
+            all_exchanges.extend(exchanges);
+        }
+        let compiled_processes = process_meta
+            .iter()
+            .map(|meta| CompiledProcess {
+                process_idx: meta.process_idx,
+                process_id: meta.process_id,
+                process_version: meta.process_version.clone(),
+                process_name: meta.process_name.clone(),
+                model_id: meta.model_id,
+                model_version: meta.model_version.clone(),
+                location: meta.location.clone(),
+                reference_year: meta.reference_year,
+                annual_supply_or_production_volume: meta.annual_supply_or_production_volume,
+                partition: ScopeProcessPartition::Public,
+            })
+            .collect::<Vec<_>>();
+        let flow_spaces = HashMap::from([
+            (
+                super::flow_link_identity_from_parts(consumer_ref_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+            (
+                super::flow_link_identity_from_parts(shared_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+        ]);
+
+        // Opt-in enabled: deterministic exact selection of provider_b (idx=2) with w = 1.0,
+        // bypassing geographic/volume competition from provider_a (US, volume=900).
+        let batch = super::compile_signed_flow_balances_with_options(
+            &all_exchanges,
+            &flow_spaces,
+            &reference_port_map,
+            &process_meta,
+            &compiled_processes,
+            ProviderRule::SplitByProcessVolume,
+            &super::ProviderLineageIndex::default(),
+            true,
+        )
+        .expect("compile with explicit provider hint");
+
+        assert_eq!(batch.decisions.len(), 1);
+        assert_eq!(
+            batch.decisions[0].decision_kind,
+            Some(CompiledProviderDecisionKind::UniqueProvider)
+        );
+        assert_eq!(
+            batch.decisions[0].resolution_strategy,
+            Some(CompiledProviderResolutionStrategy::ExplicitProvider)
+        );
+        assert_eq!(batch.decisions[0].failure_reason, None);
+        assert_eq!(batch.decisions[0].allocations.len(), 1);
+        assert_eq!(batch.decisions[0].allocations[0].provider_idx, 2);
+        assert_close(batch.decisions[0].allocations[0].weight, 1.0);
+        assert_eq!(batch.technosphere_edges.len(), 1);
+        assert_eq!(batch.technosphere_edges[0].provider_idx, 2);
+        assert_close(batch.technosphere_edges[0].amount, 4.0);
+        assert_eq!(batch.matching_stats.matched_unique_provider, 1);
+        assert_eq!(batch.matching_stats.matched_multi_provider, 0);
+        assert_eq!(batch.unresolved.len(), 0);
+
+        // BFS selection with opt-in enabled pulls only pinned_provider, not competing_provider.
+        let roots = vec![RequestRootProcess::new(consumer_id, "01.00.000".to_owned())];
+        let bfs = super::resolve_process_selection_with_options(
+            rows,
+            false,
+            &[100],
+            None,
+            &roots,
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+            None,
+            &super::ProviderLineageIndex::default(),
+            true,
+        )
+        .expect("bfs with explicit provider hint");
+        let selected_ids = bfs
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            selected_ids,
+            BTreeSet::from([consumer_id, pinned_provider_id])
+        );
+    }
+
+    #[test]
+    fn explicit_provider_hint_opt_in_fails_closed_on_missing_ambiguous_incompatible_or_malformed() {
+        let consumer_ref_flow = Uuid::new_v4();
+        let target_flow = Uuid::new_v4();
+        let other_flow = Uuid::new_v4();
+        let consumer_id = Uuid::new_v4();
+        let competing_provider_id = Uuid::new_v4();
+        let wrong_flow_provider_id = Uuid::new_v4();
+        let wrong_version_flow_provider_id = Uuid::new_v4();
+        let same_sign_provider_id = Uuid::new_v4();
+        let multi_version_provider_id = Uuid::new_v4();
+        let state_120_result_id = Uuid::new_v4();
+
+        let make_row = |id: Uuid,
+                        version: &str,
+                        state_code: i32,
+                        ref_dir: &str,
+                        ref_flow: Uuid,
+                        ref_flow_version: &str| ProcessRow {
+            id,
+            version: version.to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": ref_dir,
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": ref_flow,
+                                    "@version": ref_flow_version
+                                },
+                                "resultingAmount": "1"
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let make_consumer = |common_other: serde_json::Value| ProcessRow {
+            id: consumer_id,
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": "Output",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": consumer_ref_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "1"
+                            },
+                            {
+                                "@dataSetInternalID": "2",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": target_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "2",
+                                "common:other": common_other
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let raw_scope = vec![
+            make_row(
+                competing_provider_id,
+                "01.00.000",
+                100,
+                "Output",
+                target_flow,
+                "01.00.000",
+            ),
+            make_row(
+                wrong_flow_provider_id,
+                "01.00.000",
+                100,
+                "Output",
+                other_flow,
+                "01.00.000",
+            ),
+            make_row(
+                wrong_version_flow_provider_id,
+                "01.00.000",
+                100,
+                "Output",
+                target_flow,
+                "02.00.000",
+            ),
+            make_row(
+                same_sign_provider_id,
+                "01.00.000",
+                100,
+                "Input",
+                target_flow,
+                "01.00.000",
+            ),
+            make_row(
+                multi_version_provider_id,
+                "01.00.000",
+                100,
+                "Output",
+                target_flow,
+                "01.00.000",
+            ),
+            make_row(
+                multi_version_provider_id,
+                "02.00.000",
+                100,
+                "Output",
+                target_flow,
+                "01.00.000",
+            ),
+            make_row(
+                state_120_result_id,
+                "01.00.000",
+                solver_worker::PUBLISHED_RESULT_PROCESS_STATE,
+                "Output",
+                target_flow,
+                "01.00.000",
+            ),
+        ];
+
+        // Production admission gate excludes state_code = 120 published Result before linking.
+        let auth = row_authorization(None);
+        let admitted_providers = raw_scope
+            .into_iter()
+            .filter(|row| {
+                super::ensure_numerical_process_rows_authorized(std::slice::from_ref(row), auth)
+                    .is_ok()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            admitted_providers
+                .iter()
+                .all(|row| row.id != state_120_result_id)
+        );
+
+        let flow_spaces = HashMap::from([
+            (
+                super::flow_link_identity_from_parts(consumer_ref_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+            (
+                super::flow_link_identity_from_parts(target_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+            (
+                super::flow_link_identity_from_parts(target_flow, "02.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+            (
+                super::flow_link_identity_from_parts(other_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+        ]);
+
+        let cases = [
+            (
+                "absent process UUID",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": Uuid::new_v4().to_string() } }),
+                CompiledProviderFailureReason::ExplicitProviderMissing,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "excluded state_code=120 result process",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": state_120_result_id.to_string(), "@version": "01.00.000" } }),
+                CompiledProviderFailureReason::ExplicitProviderMissing,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "nonexistent process version",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": competing_provider_id.to_string(), "@version": "99.00.000" } }),
+                CompiledProviderFailureReason::ExplicitProviderMissing,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "ambiguous omitted process version",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": multi_version_provider_id.to_string() } }),
+                CompiledProviderFailureReason::ExplicitProviderAmbiguousVersion,
+                CompiledProviderDecisionKind::MultiUnresolved,
+            ),
+            (
+                "wrong reference flow",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": wrong_flow_provider_id.to_string(), "@version": "01.00.000" } }),
+                CompiledProviderFailureReason::ExplicitProviderIncompatiblePort,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "wrong reference flow version",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": wrong_version_flow_provider_id.to_string(), "@version": "01.00.000" } }),
+                CompiledProviderFailureReason::ExplicitProviderIncompatiblePort,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "same-sign reference port",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": same_sign_provider_id.to_string(), "@version": "01.00.000" } }),
+                CompiledProviderFailureReason::ExplicitProviderIncompatiblePort,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+            (
+                "malformed explicit provider hint",
+                json!({ "tiangong:defaultProvider": { "@refObjectId": "invalid-uuid" } }),
+                CompiledProviderFailureReason::ExplicitProviderInvalidHint,
+                CompiledProviderDecisionKind::NoProvider,
+            ),
+        ];
+
+        for (label, common_other, expected_reason, expected_kind) in cases {
+            let mut rows = vec![make_consumer(common_other)];
+            rows.extend(admitted_providers.clone());
+
+            let mut process_meta = Vec::new();
+            let mut all_exchanges = Vec::new();
+            let mut reference_port_map: super::ReferencePortMap = HashMap::new();
+            for (idx, row) in rows.iter().enumerate() {
+                let process_idx = i32::try_from(idx).expect("idx");
+                let (meta, exchanges, _, _, _) = super::parse_process_chunk(
+                    row,
+                    process_idx,
+                    NormalizationMode::Strict,
+                    AllocationMode::Strict,
+                )
+                .expect("parse process");
+                for ex in &exchanges {
+                    if ex.is_reference_exchange {
+                        reference_port_map
+                            .entry(super::flow_link_identity(ex))
+                            .or_default()
+                            .push(
+                                super::reference_port_candidate_from_exchange(ex)
+                                    .expect("reference port"),
+                            );
+                    }
+                }
+                process_meta.push(meta);
+                all_exchanges.extend(exchanges);
+            }
+            let compiled_processes = process_meta
+                .iter()
+                .map(|meta| CompiledProcess {
+                    process_idx: meta.process_idx,
+                    process_id: meta.process_id,
+                    process_version: meta.process_version.clone(),
+                    process_name: meta.process_name.clone(),
+                    model_id: meta.model_id,
+                    model_version: meta.model_version.clone(),
+                    location: meta.location.clone(),
+                    reference_year: meta.reference_year,
+                    annual_supply_or_production_volume: meta.annual_supply_or_production_volume,
+                    partition: ScopeProcessPartition::Public,
+                })
+                .collect::<Vec<_>>();
+
+            let batch = super::compile_signed_flow_balances_with_options(
+                &all_exchanges,
+                &flow_spaces,
+                &reference_port_map,
+                &process_meta,
+                &compiled_processes,
+                ProviderRule::SplitByProcessVolume,
+                &super::ProviderLineageIndex::default(),
+                true,
+            )
+            .expect("compile fail-closed explicit hint");
+
+            assert_eq!(batch.decisions.len(), 1, "{label}");
+            assert_eq!(
+                batch.decisions[0].failure_reason,
+                Some(expected_reason),
+                "{label}"
+            );
+            assert_eq!(
+                batch.decisions[0].decision_kind,
+                Some(expected_kind),
+                "{label}"
+            );
+            assert!(batch.decisions[0].allocations.is_empty(), "{label}");
+            assert!(batch.technosphere_edges.is_empty(), "{label}");
+            assert_eq!(batch.unresolved.len(), 1, "{label}");
+
+            // BFS must also fail closed and not silently pull competing providers into scope.
+            let roots = vec![RequestRootProcess::new(consumer_id, "01.00.000".to_owned())];
+            let bfs = super::resolve_process_selection_with_options(
+                rows,
+                false,
+                &[100],
+                None,
+                &roots,
+                ProviderRule::SplitByProcessVolume,
+                0,
+                Some(&flow_spaces),
+                None,
+                &super::ProviderLineageIndex::default(),
+                true,
+            )
+            .expect("bfs fail-closed explicit hint");
+            let selected_ids = bfs
+                .processes
+                .iter()
+                .map(|proc| proc.id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                selected_ids,
+                BTreeSet::from([consumer_id]),
+                "BFS must not silently fall back on {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_provider_hint_default_mode_preserves_signed_flow_balance_v1_multi_provider_behavior()
+     {
+        let consumer_ref_flow = Uuid::new_v4();
+        let shared_flow = Uuid::new_v4();
+        let consumer_id = Uuid::new_v4();
+        let competing_provider_id = Uuid::new_v4();
+        let pinned_provider_id = Uuid::new_v4();
+
+        let make_provider = |id: Uuid, volume: &str| ProcessRow {
+            id,
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "geography": {
+                            "locationOfOperationSupplyOrProduction": { "@location": "US" }
+                        },
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "modellingAndValidation": {
+                        "dataSourcesTreatmentAndRepresentativeness": {
+                            "annualSupplyOrProductionVolume": volume
+                        }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": "Output",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": shared_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "1"
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let consumer = ProcessRow {
+            id: consumer_id,
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "geography": {
+                            "locationOfOperationSupplyOrProduction": { "@location": "US" }
+                        },
+                        "quantitativeReference": { "referenceToReferenceFlow": "1" }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "@dataSetInternalID": "1",
+                                "exchangeDirection": "Output",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": consumer_ref_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "1"
+                            },
+                            {
+                                "@dataSetInternalID": "2",
+                                "exchangeDirection": "Input",
+                                "referenceToFlowDataSet": {
+                                    "@refObjectId": shared_flow,
+                                    "@version": "01.00.000"
+                                },
+                                "resultingAmount": "10",
+                                "common:other": {
+                                    "tiangong:defaultProvider": {
+                                        "@refObjectId": pinned_provider_id.to_string(),
+                                        "@version": "01.00.000"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        };
+
+        let rows = vec![
+            consumer,
+            make_provider(competing_provider_id, "300"),
+            make_provider(pinned_provider_id, "100"),
+        ];
+
+        let mut process_meta = Vec::new();
+        let mut all_exchanges = Vec::new();
+        let mut reference_port_map: super::ReferencePortMap = HashMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let process_idx = i32::try_from(idx).expect("idx");
+            let (meta, exchanges, _, _, _) = super::parse_process_chunk(
+                row,
+                process_idx,
+                NormalizationMode::Strict,
+                AllocationMode::Strict,
+            )
+            .expect("parse process");
+            for ex in &exchanges {
+                if ex.is_reference_exchange {
+                    reference_port_map
+                        .entry(super::flow_link_identity(ex))
+                        .or_default()
+                        .push(
+                            super::reference_port_candidate_from_exchange(ex)
+                                .expect("reference port"),
+                        );
+                }
+            }
+            process_meta.push(meta);
+            all_exchanges.extend(exchanges);
+        }
+        let compiled_processes = process_meta
+            .iter()
+            .map(|meta| CompiledProcess {
+                process_idx: meta.process_idx,
+                process_id: meta.process_id,
+                process_version: meta.process_version.clone(),
+                process_name: meta.process_name.clone(),
+                model_id: meta.model_id,
+                model_version: meta.model_version.clone(),
+                location: meta.location.clone(),
+                reference_year: meta.reference_year,
+                annual_supply_or_production_volume: meta.annual_supply_or_production_volume,
+                partition: ScopeProcessPartition::Public,
+            })
+            .collect::<Vec<_>>();
+        let flow_spaces = HashMap::from([
+            (
+                super::flow_link_identity_from_parts(consumer_ref_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+            (
+                super::flow_link_identity_from_parts(shared_flow, "01.00.000"),
+                CompiledFlowSpace::Technosphere,
+            ),
+        ]);
+
+        // Default mode (allow_explicit_provider_hints = false) preserves split_by_process_volume.
+        let batch = super::compile_signed_flow_balances(
+            &all_exchanges,
+            &flow_spaces,
+            &reference_port_map,
+            &process_meta,
+            &compiled_processes,
+            ProviderRule::SplitByProcessVolume,
+            &super::ProviderLineageIndex::default(),
+        )
+        .expect("default signed-flow-balance-v1 compilation");
+
+        assert_eq!(batch.decisions.len(), 1);
+        assert_eq!(
+            batch.decisions[0].decision_kind,
+            Some(CompiledProviderDecisionKind::MultiResolved)
+        );
+        assert_eq!(
+            batch.decisions[0].resolution_strategy,
+            Some(CompiledProviderResolutionStrategy::SplitByProcessVolume)
+        );
+        assert_eq!(batch.decisions[0].allocations.len(), 2);
+        let weight_by_idx = batch.decisions[0]
+            .allocations
+            .iter()
+            .map(|alloc| (alloc.provider_idx, alloc.weight))
+            .collect::<HashMap<_, _>>();
+        assert_close(weight_by_idx[&1], 0.75);
+        assert_close(weight_by_idx[&2], 0.25);
+
+        // Default BFS selection also retains both competing providers.
+        let roots = vec![RequestRootProcess::new(consumer_id, "01.00.000".to_owned())];
+        let bfs = resolve_process_selection(
+            rows,
+            false,
+            &[100],
+            None,
+            &roots,
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+        )
+        .expect("default bfs selection");
+        let selected_ids = bfs
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            selected_ids,
+            BTreeSet::from([consumer_id, competing_provider_id, pinned_provider_id])
         );
     }
 }

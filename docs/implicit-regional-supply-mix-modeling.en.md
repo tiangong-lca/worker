@@ -25,9 +25,9 @@ checkPaths:
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/signed_flow.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
-lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: verified opt-in explicit defaultProvider hint primitives leave default implicit regional supply mix modeling and split_by_process_volume routing unchanged."
 related:
   - AGENTS.md
   - docs/agents/repo-architecture.md

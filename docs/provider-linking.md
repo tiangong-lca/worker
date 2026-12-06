@@ -23,11 +23,12 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-11-20
-lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #381: checked explicit Model supply, open exchanges, signed eligibility, volume interpretation and historical allocation against the PR implementation."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: added opt-in explicit defaultProvider resolution primitives, multi-output co-product allocation helper, and cross-repo RFC link while preserving default signed-flow-balance-v1 and tidas-reference-allocation-v5 runtime behavior."
 related:
   - docs/provider-linking.en.md
+  - docs/rfc-explicit-provider-and-multi-output.md
   - AGENTS.md
   - docs/implicit-regional-supply-mix-modeling.md
   - docs/implicit-regional-supply-mix-modeling.en.md
@@ -36,7 +37,7 @@ related:
 
 # 供应者链接运行规则
 
-[English](provider-linking.en.md) · [隐式区域供应组合的建模方法](implicit-regional-supply-mix-modeling.md)
+[English](provider-linking.en.md) · [隐式区域供应组合的建模方法](implicit-regional-supply-mix-modeling.md) · [RFC：显式 defaultProvider 与多产出副产品解析](rfc-explicit-provider-and-multi-output.md)
 
 Worker 在构建快照时逐笔链接技术系统交换，生成过程间的需求矩阵 `A`。求解阶段使用已经冻结的矩阵。对于 Model 主结果，建模者在图中指定的内部交付已随汇总抵消，相关过程的清单贡献已计入结果。下面的规则作用于结果边界上仍需供应或处理的交换，同样适用于普通 Process 的开放交换。
 
@@ -152,3 +153,5 @@ M = I - A
 Worker 仅为最终过程依赖集合实际引用的 Flow 版本分配矩阵索引。LCIA 因子只在与基本流轴及适用方向相符时进入表征矩阵 `C`；有效目标必须解析为基本流。相关流属性、单位组、来源和联系人随所需依赖解析。表征因子不参与供应者选择。构建器批量读取相关 Model 版本，缓存嵌套组成关系供候选查询；耗时记录在 `fetch_provider_lineage_sec`。求解时直接使用冻结的稀疏矩阵。
 
 分配规则也有独立的版本约束。采用 `tidas-reference-allocation-v5` 的新计算检查已存分配标识，证书范围与冻结的数据快照均须声明兼容版本。部署时需配套采用生成该标识的 Database 和 Edge 版本；历史分配产物仍可解码和读取。
+
+Worker 同时预置了严格显式启用（默认关闭）的交换级 `common:other -> tiangong:defaultProvider` 链接原语及多产出副产品分配守恒解析器（`resolve_all_co_product_allocations`）。在 [显式 defaultProvider 与多产出副产品解析 RFC](rfc-explicit-provider-and-multi-output.md) 所列的跨仓库 schema、数据库与矩阵轴前提条件完成前，默认 `signed-flow-balance-v1` 与 `tidas-reference-allocation-v5` 快照构建与计算契约保持不变。

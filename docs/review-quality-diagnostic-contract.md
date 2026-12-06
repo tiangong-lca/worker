@@ -28,9 +28,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-11-20
-lastReviewedCommit: d427c6928a01df3fcae0211acbd078f028bda6b7
-lastReviewedNote: "Worker #315: reviewed bounded claim transport, uncertain-commit reconciliation, unchanged handler fencing and isolated PostgreSQL fault proof."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: reviewed opt-in explicit provider hint enum additions in compiled_graph.rs; Review Admin quality diagnostic keeps default signed-flow-balance-v1 behavior and unchanged report contract."
 related:
   - AGENTS.md
   - .docpact/config.yaml

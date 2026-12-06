@@ -24,9 +24,9 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-11-19
-lastReviewedCommit: 3cba273e5e029fadd62278498116cc27240186de
-lastReviewedNote: "Worker #288 reviewed environment-independent finite diagnostics and preserved native signed-flow selection, numerical eligibility, readiness and calculation identity. Regional guidance now consistently permits eligible diagonal contributions."
+lastReviewedAt: 2026-12-06
+lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedNote: "Worker #401: reviewed additive explicit_provider resolution/failure diagnostic labels in readiness.rs; default signed-flow-balance-v1 readiness schema, blockers, findings, and next_action semantics remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

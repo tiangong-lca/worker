@@ -930,6 +930,7 @@ fn provider_decision_kind_label(kind: CompiledProviderDecisionKind) -> String {
 fn provider_resolution_strategy_label(strategy: CompiledProviderResolutionStrategy) -> String {
     match strategy {
         CompiledProviderResolutionStrategy::UniqueProvider => "unique_provider",
+        CompiledProviderResolutionStrategy::ExplicitProvider => "explicit_provider",
         CompiledProviderResolutionStrategy::SelectedModelResult => "selected_model_result",
         CompiledProviderResolutionStrategy::BestProviderStrict => "best_provider_strict",
         CompiledProviderResolutionStrategy::SplitByEvidence => "split_by_evidence",
@@ -954,6 +955,16 @@ fn provider_failure_reason_label(reason: CompiledProviderFailureReason) -> Strin
         CompiledProviderFailureReason::NoOppositeSignReference => "no_opposite_sign_reference",
         CompiledProviderFailureReason::LineageOverlapRequiresBinding => {
             "lineage_overlap_requires_binding"
+        }
+        CompiledProviderFailureReason::ExplicitProviderMissing => "explicit_provider_missing",
+        CompiledProviderFailureReason::ExplicitProviderAmbiguousVersion => {
+            "explicit_provider_ambiguous_version"
+        }
+        CompiledProviderFailureReason::ExplicitProviderIncompatiblePort => {
+            "explicit_provider_incompatible_port"
+        }
+        CompiledProviderFailureReason::ExplicitProviderInvalidHint => {
+            "explicit_provider_invalid_hint"
         }
     }
     .to_owned()

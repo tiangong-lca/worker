@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-12-02"
-lastReviewedCommit: "202bcb1299b9be8daed513d808cd55a8d78ae4b4"
-lastReviewedNote: "Worker #399: reviewed README cache-builder description alignment removing national-carbon branch branding while preserving operator CLI flags and cache key defaults."
+lastReviewedAt: "2026-12-06"
+lastReviewedCommit: "0f5b42983fe17b841bfaf57b01e14109b1b4e7a8"
+lastReviewedNote: "Worker #401: registered docs/rfc-explicit-provider-and-multi-output.md and reviewed opt-in explicit defaultProvider hints and multi-output allocation helper with unchanged default signed-flow-balance-v1 and tidas-reference-allocation-v5 contracts."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.
@@ -47,6 +47,7 @@ ownership:
           - docs/frontend-integration.md
           - docs/provider-linking.md
           - docs/provider-linking.en.md
+          - docs/rfc-explicit-provider-and-multi-output.md
           - docs/implicit-regional-supply-mix-modeling.md
           - docs/implicit-regional-supply-mix-modeling.en.md
           - docs/tidas-package-contract.md
@@ -115,6 +116,7 @@ coverage:
     - docs/frontend-integration.md
     - docs/provider-linking.md
     - docs/provider-linking.en.md
+    - docs/rfc-explicit-provider-and-multi-output.md
     - docs/implicit-regional-supply-mix-modeling.md
     - docs/implicit-regional-supply-mix-modeling.en.md
     - docs/tidas-package-contract.md
@@ -233,6 +235,7 @@ routing:
         - docs/agents/repo-architecture.md
         - docs/provider-linking.md
         - docs/provider-linking.en.md
+        - docs/rfc-explicit-provider-and-multi-output.md
         - docs/implicit-regional-supply-mix-modeling.md
         - docs/implicit-regional-supply-mix-modeling.en.md
     package-worker:
@@ -288,6 +291,7 @@ routing:
         - docs/frontend-integration.md
         - docs/provider-linking.md
         - docs/provider-linking.en.md
+        - docs/rfc-explicit-provider-and-multi-output.md
         - docs/implicit-regional-supply-mix-modeling.md
         - docs/implicit-regional-supply-mix-modeling.en.md
         - docs/tidas-package-contract.md
@@ -320,6 +324,7 @@ docInventory:
     - docs/frontend-integration.md
     - docs/provider-linking.md
     - docs/provider-linking.en.md
+    - docs/rfc-explicit-provider-and-multi-output.md
     - docs/implicit-regional-supply-mix-modeling.md
     - docs/implicit-regional-supply-mix-modeling.en.md
     - docs/tidas-package-contract.md
@@ -613,6 +618,8 @@ rules:
         kind: runtime-contract
       - path: docs/provider-linking.en.md
         kind: runtime-contract
+      - path: docs/rfc-explicit-provider-and-multi-output.md
+        kind: design-rfc
       - path: crates/solver-worker/src/bin/snapshot_builder.rs
         kind: runtime-code
       - path: crates/solver-worker/src/compiled_graph.rs
@@ -629,6 +636,8 @@ rules:
       - path: docs/provider-linking.md
         mode: review_or_update
       - path: docs/provider-linking.en.md
+        mode: review_or_update
+      - path: docs/rfc-explicit-provider-and-multi-output.md
         mode: review_or_update
       - path: docs/implicit-regional-supply-mix-modeling.md
         mode: review_or_update

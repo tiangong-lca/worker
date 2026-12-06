@@ -1,6 +1,6 @@
 //! Shared TIDAS process calculation semantics.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use anyhow::{Context, bail};
@@ -35,12 +35,44 @@ pub enum TidasAllocationResolution {
     SparseZero,
 }
 
+impl TidasAllocationResolution {
+    /// Effective numeric allocation multiplier for a non-reference exchange.
+    #[must_use]
+    pub const fn effective_fraction(self) -> f64 {
+        match self {
+            Self::Undeclared | Self::LegacyEmptyUndeclared => 1.0,
+            Self::Explicit { fraction } | Self::LegacyInferredReference { fraction } => fraction,
+            Self::SparseZero => 0.0,
+        }
+    }
+}
+
 /// Process-wide interpretation, before reference normalization and flow linking.
 #[derive(Debug)]
 pub struct TidasProcessAllocation {
     /// One resolution per source exchange, in the original order.
     pub exchanges: Vec<TidasAllocationResolution>,
     /// Explicit Product/Waste targets whose exact Flow revisions must be verified by the caller.
+    pub allocation_target_indices: Vec<usize>,
+}
+
+/// Resolved allocation vector for one quantitative reference co-product in a multi-output process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedCoProductAllocation {
+    /// Exchange `@dataSetInternalID` of this co-product reference.
+    pub reference_internal_id: String,
+    /// Zero-based index of this co-product reference exchange in the input `exchanges` slice.
+    pub reference_exchange_index: usize,
+    /// Per-exchange allocation resolution, in the original `exchanges` order.
+    pub exchanges: Vec<TidasAllocationResolution>,
+    /// Effective numeric allocation fraction (`0.0..=1.0`) per exchange in original order.
+    ///
+    /// For this co-product's own reference exchange, the fraction is `1.0`. For other co-product
+    /// reference exchanges in `reference_internal_ids`, the fraction is `0.0`. For every
+    /// non-reference exchange, the sum across all resolved co-products is verified to conserve
+    /// 100.000% within `ALLOCATION_SUM_TOLERANCE`.
+    pub fractions: Vec<f64>,
+    /// Indices of explicit Product/Waste allocation targets referenced by the process.
     pub allocation_target_indices: Vec<usize>,
 }
 
@@ -152,6 +184,308 @@ pub fn resolve_tidas_process_allocations(
         exchanges: resolutions,
         allocation_target_indices,
     })
+}
+
+/// Resolves allocation vectors for all `k >= 1` quantitative reference flows in a TIDAS process.
+///
+/// Returns a deterministic `BTreeMap` keyed by each co-product's trimmed `@dataSetInternalID`.
+/// Every non-reference exchange is verified to conserve 100.000% across the declared co-products
+/// within `ALLOCATION_SUM_TOLERANCE`; missing, unbalanced, ambiguous, or leaked allocations fail
+/// closed. Does not modify source documents or alter single-reference
+/// `resolve_tidas_process_allocations` behavior.
+pub fn resolve_all_co_product_allocations(
+    exchanges: &[&Value],
+    reference_internal_ids: &[&str],
+) -> anyhow::Result<BTreeMap<String, ResolvedCoProductAllocation>> {
+    if reference_internal_ids.is_empty() {
+        bail!("co-product allocation requires at least one quantitative reference internal ID");
+    }
+
+    let (ids, all_ids) = collect_exchange_internal_ids(exchanges)?;
+    let reference_indices = resolve_co_product_reference_indices(&ids, reference_internal_ids)?;
+    let reference_exchange_index_set: HashSet<usize> =
+        reference_indices.values().copied().collect();
+    let co_product_count = reference_indices.len();
+
+    let ProcessAllocationDeclarations { targets, legacy } =
+        collect_process_allocation_declarations(exchanges)?;
+    if !targets.is_empty() && !legacy.is_empty() {
+        bail!("targeted allocations and legacy output shares must not be mixed in one Process");
+    }
+    let allocation_target_indices =
+        validate_explicit_allocation_targets(exchanges, &ids, &all_ids, &targets)?;
+
+    let is_output = |index: usize| {
+        exchanges[index]
+            .get("exchangeDirection")
+            .and_then(Value::as_str)
+            .is_some_and(|direction| direction.trim() == "Output")
+    };
+
+    let result = if legacy.iter().any(|(index, _)| is_output(*index)) {
+        resolve_legacy_co_product_allocations(
+            exchanges.len(),
+            &ids,
+            &legacy,
+            is_output,
+            &reference_indices,
+            &reference_exchange_index_set,
+            &allocation_target_indices,
+        )?
+    } else {
+        resolve_targeted_co_product_allocations(
+            exchanges,
+            &ids,
+            &all_ids,
+            &reference_indices,
+            &reference_exchange_index_set,
+            &allocation_target_indices,
+        )?
+    };
+
+    verify_co_product_conservation(
+        &ids,
+        &reference_exchange_index_set,
+        co_product_count,
+        &result,
+    )?;
+
+    Ok(result)
+}
+
+fn collect_exchange_internal_ids(
+    exchanges: &[&Value],
+) -> anyhow::Result<(Vec<Option<String>>, HashSet<String>)> {
+    let ids = exchanges
+        .iter()
+        .map(|exchange| match exchange.get("@dataSetInternalID") {
+            Some(Value::String(id)) => Some(id.trim().to_owned()),
+            Some(Value::Number(id)) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut all_ids = HashSet::new();
+    for id in ids.iter().flatten() {
+        if id.is_empty() || !all_ids.insert(id.clone()) {
+            bail!("invalid or duplicate exchange internal ID={id}");
+        }
+    }
+    Ok((ids, all_ids))
+}
+
+fn resolve_co_product_reference_indices(
+    ids: &[Option<String>],
+    reference_internal_ids: &[&str],
+) -> anyhow::Result<BTreeMap<String, usize>> {
+    let mut reference_indices = BTreeMap::new();
+    for raw_ref_id in reference_internal_ids {
+        let ref_id = raw_ref_id.trim();
+        if ref_id.is_empty() {
+            bail!("quantitative reference internal ID is empty");
+        }
+        let Some(index) = ids.iter().position(|id| id.as_deref() == Some(ref_id)) else {
+            bail!(
+                "quantitative reference internal ID {ref_id} must identify an existing Process exchange"
+            );
+        };
+        if reference_indices.insert(ref_id.to_owned(), index).is_some() {
+            bail!("duplicate quantitative reference internal ID {ref_id}");
+        }
+    }
+    Ok(reference_indices)
+}
+
+fn validate_explicit_allocation_targets(
+    exchanges: &[&Value],
+    ids: &[Option<String>],
+    all_ids: &HashSet<String>,
+    targets: &HashSet<String>,
+) -> anyhow::Result<Vec<usize>> {
+    if let Some(target) = targets
+        .iter()
+        .filter(|target| !all_ids.contains(*target))
+        .min()
+    {
+        bail!("allocation target {target} must identify an existing unique exchange");
+    }
+    for (index, id) in ids.iter().enumerate() {
+        if let Some(id) = id.as_ref()
+            && targets.contains(id)
+            && !exchanges[index]
+                .get("exchangeDirection")
+                .and_then(Value::as_str)
+                .is_some_and(|direction| matches!(direction.trim(), "Input" | "Output"))
+        {
+            bail!("allocation target {id} requires Input or Output exchangeDirection");
+        }
+    }
+    Ok(ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| id.as_ref().is_some_and(|id| targets.contains(id)))
+        .map(|(index, _)| index)
+        .collect())
+}
+
+fn resolve_legacy_co_product_allocations<F>(
+    exchange_count: usize,
+    ids: &[Option<String>],
+    legacy: &[(usize, f64)],
+    is_output: F,
+    reference_indices: &BTreeMap<String, usize>,
+    reference_exchange_index_set: &HashSet<usize>,
+    allocation_target_indices: &[usize],
+) -> anyhow::Result<BTreeMap<String, ResolvedCoProductAllocation>>
+where
+    F: Fn(usize) -> bool,
+{
+    if legacy.iter().any(|(index, _)| !is_output(*index)) {
+        bail!("legacy product shares must be declared on Output exchanges only");
+    }
+    if legacy.iter().any(|(index, _)| ids[*index].is_none()) {
+        bail!("legacy output share is missing its exchange internal ID");
+    }
+    let total_sum: f64 = legacy.iter().map(|(_, fraction)| *fraction).sum();
+    if !total_sum.is_finite() || (total_sum - 1.0).abs() > ALLOCATION_SUM_TOLERANCE {
+        bail!(
+            "legacy output shares must sum to 100%; actual sum is {}%",
+            total_sum * 100.0
+        );
+    }
+
+    let legacy_by_index: HashMap<usize, f64> = legacy.iter().copied().collect();
+    let co_product_count = reference_indices.len();
+    let mut co_product_share_sum = 0.0;
+    let mut result = BTreeMap::new();
+
+    for (ref_id, &ref_idx) in reference_indices {
+        let share = if co_product_count == 1 {
+            legacy_by_index.get(&ref_idx).copied().unwrap_or(1.0)
+        } else {
+            legacy_by_index.get(&ref_idx).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "legacy output share is missing for quantitative reference co-product {ref_id}"
+                )
+            })?
+        };
+        co_product_share_sum += share;
+        let fractions = (0..exchange_count)
+            .map(|exchange_index| {
+                if exchange_index == ref_idx {
+                    1.0
+                } else if reference_exchange_index_set.contains(&exchange_index) {
+                    0.0
+                } else {
+                    share
+                }
+            })
+            .collect();
+        result.insert(
+            ref_id.clone(),
+            ResolvedCoProductAllocation {
+                reference_internal_id: ref_id.clone(),
+                reference_exchange_index: ref_idx,
+                exchanges: vec![
+                    TidasAllocationResolution::Explicit { fraction: share };
+                    exchange_count
+                ],
+                fractions,
+                allocation_target_indices: allocation_target_indices.to_vec(),
+            },
+        );
+    }
+
+    if !co_product_share_sum.is_finite()
+        || (co_product_share_sum - 1.0).abs() > ALLOCATION_SUM_TOLERANCE
+    {
+        bail!(
+            "legacy output shares across {co_product_count} quantitative reference co-products must sum to 100%; actual sum is {}%",
+            co_product_share_sum * 100.0
+        );
+    }
+
+    Ok(result)
+}
+
+fn resolve_targeted_co_product_allocations(
+    exchanges: &[&Value],
+    ids: &[Option<String>],
+    all_ids: &HashSet<String>,
+    reference_indices: &BTreeMap<String, usize>,
+    reference_exchange_index_set: &HashSet<usize>,
+    allocation_target_indices: &[usize],
+) -> anyhow::Result<BTreeMap<String, ResolvedCoProductAllocation>> {
+    let co_product_count = reference_indices.len();
+    let mut result = BTreeMap::new();
+
+    for (ref_id, &ref_idx) in reference_indices {
+        let mut resolutions = Vec::with_capacity(exchanges.len());
+        let mut fractions = Vec::with_capacity(exchanges.len());
+
+        for (exchange_index, exchange) in exchanges.iter().enumerate() {
+            let resolution =
+                resolve_tidas_exchange_allocation(exchange, ref_id, all_ids, co_product_count)?;
+            let effective = if exchange_index == ref_idx {
+                1.0
+            } else if reference_exchange_index_set.contains(&exchange_index) {
+                0.0
+            } else {
+                if co_product_count > 1
+                    && matches!(
+                        resolution,
+                        TidasAllocationResolution::Undeclared
+                            | TidasAllocationResolution::LegacyEmptyUndeclared
+                    )
+                {
+                    bail!(
+                        "multi-output process requires explicit co-product allocation on non-reference exchange index={exchange_index} (id={})",
+                        ids[exchange_index].as_deref().unwrap_or("unknown")
+                    );
+                }
+                resolution.effective_fraction()
+            };
+            resolutions.push(resolution);
+            fractions.push(effective);
+        }
+
+        result.insert(
+            ref_id.clone(),
+            ResolvedCoProductAllocation {
+                reference_internal_id: ref_id.clone(),
+                reference_exchange_index: ref_idx,
+                exchanges: resolutions,
+                fractions,
+                allocation_target_indices: allocation_target_indices.to_vec(),
+            },
+        );
+    }
+
+    Ok(result)
+}
+
+fn verify_co_product_conservation(
+    ids: &[Option<String>],
+    reference_exchange_index_set: &HashSet<usize>,
+    co_product_count: usize,
+    resolved: &BTreeMap<String, ResolvedCoProductAllocation>,
+) -> anyhow::Result<()> {
+    for (exchange_index, id) in ids.iter().enumerate() {
+        if reference_exchange_index_set.contains(&exchange_index) {
+            continue;
+        }
+        let sum: f64 = resolved
+            .values()
+            .map(|allocation| allocation.fractions[exchange_index])
+            .sum();
+        if !sum.is_finite() || (sum - 1.0).abs() > ALLOCATION_SUM_TOLERANCE {
+            bail!(
+                "co-product allocations must conserve 100% on non-reference exchange index={exchange_index} (id={}); actual sum across {co_product_count} co-products is {}%",
+                id.as_deref().unwrap_or("unknown"),
+                sum * 100.0
+            );
+        }
+    }
+    Ok(())
 }
 
 struct ProcessAllocationDeclarations {
@@ -1061,5 +1395,273 @@ mod tests {
             Some(&Value::String("1".to_owned()))
         );
         assert_eq!(preferred_calculation_amount_value(&json!({})), None);
+    }
+
+    fn all_co_product_allocations(
+        rows: &Value,
+        references: &[&str],
+    ) -> anyhow::Result<std::collections::BTreeMap<String, super::ResolvedCoProductAllocation>>
+    {
+        super::resolve_all_co_product_allocations(
+            &rows.as_array().unwrap().iter().collect::<Vec<_>>(),
+            references,
+        )
+    }
+
+    #[test]
+    fn multi_output_two_co_product_physical_allocation_conserves_100_percent() {
+        let rows = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "1", "@allocatedFraction": "60.000"},
+                        {"@internalReferenceToCoProduct": "2", "@allocatedFraction": "40.000"}
+                    ]
+                }
+            },
+            {
+                "@dataSetInternalID": "4",
+                "exchangeDirection": "Output",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "1", "@allocatedFraction": 60},
+                        {"@internalReferenceToCoProduct": "2", "@allocatedFraction": 40}
+                    ]
+                }
+            }
+        ]);
+
+        let resolved =
+            all_co_product_allocations(&rows, &["2", "1"]).expect("resolve 2 co-products");
+        assert_eq!(resolved.keys().cloned().collect::<Vec<_>>(), vec!["1", "2"]);
+
+        let first = &resolved["1"];
+        let second = &resolved["2"];
+        assert_eq!(first.reference_exchange_index, 0);
+        assert_eq!(second.reference_exchange_index, 1);
+        assert_eq!(first.allocation_target_indices, vec![0, 1]);
+        assert!((first.fractions[0] - 1.0).abs() <= f64::EPSILON);
+        assert!((first.fractions[1] - 0.0).abs() <= f64::EPSILON);
+        assert!((second.fractions[0] - 0.0).abs() <= f64::EPSILON);
+        assert!((second.fractions[1] - 1.0).abs() <= f64::EPSILON);
+
+        for exchange_index in [2, 3] {
+            assert!((first.fractions[exchange_index] - 0.6).abs() <= f64::EPSILON);
+            assert!((second.fractions[exchange_index] - 0.4).abs() <= f64::EPSILON);
+            let sum = first.fractions[exchange_index] + second.fractions[exchange_index];
+            assert!((sum - 1.0).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn multi_output_three_co_product_economic_and_causal_allocation_matrix() {
+        let rows = json!([
+            {"@dataSetInternalID": "p1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "p2", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "p3", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "electricity",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "p1", "@allocatedFraction": "33.333"},
+                        {"@internalReferenceToCoProduct": "p2", "@allocatedFraction": "33.333"},
+                        {"@internalReferenceToCoProduct": "p3", "@allocatedFraction": "33.333"}
+                    ]
+                }
+            },
+            {
+                "@dataSetInternalID": "economic_feedstock",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "p1", "@allocatedFraction": "50.000"},
+                        {"@internalReferenceToCoProduct": "p2", "@allocatedFraction": "35.000"},
+                        {"@internalReferenceToCoProduct": "p3", "@allocatedFraction": "15.000"}
+                    ]
+                }
+            },
+            {
+                "@dataSetInternalID": "causal_packaging",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": {
+                        "@internalReferenceToCoProduct": "p2",
+                        "@allocatedFraction": "100.000"
+                    }
+                }
+            }
+        ]);
+
+        let resolved =
+            all_co_product_allocations(&rows, &["p1", "p2", "p3"]).expect("resolve 3 co-products");
+        assert_eq!(
+            resolved.keys().cloned().collect::<Vec<_>>(),
+            vec!["p1", "p2", "p3"]
+        );
+
+        // Shared electricity with 3-decimal rounding (99.999% within tolerance)
+        assert!((resolved["p1"].fractions[3] - 0.333_33).abs() <= 1e-12);
+        assert!((resolved["p2"].fractions[3] - 0.333_33).abs() <= 1e-12);
+        assert!((resolved["p3"].fractions[3] - 0.333_33).abs() <= 1e-12);
+
+        // Economic feedstock
+        assert!((resolved["p1"].fractions[4] - 0.50).abs() <= 1e-12);
+        assert!((resolved["p2"].fractions[4] - 0.35).abs() <= 1e-12);
+        assert!((resolved["p3"].fractions[4] - 0.15).abs() <= 1e-12);
+
+        // Causal packaging: 100% to p2, sparse zero to p1 and p3
+        assert_eq!(
+            resolved["p1"].exchanges[5],
+            TidasAllocationResolution::SparseZero
+        );
+        assert_fraction(resolved["p2"].exchanges[5], 1.0);
+        assert_eq!(
+            resolved["p3"].exchanges[5],
+            TidasAllocationResolution::SparseZero
+        );
+        assert!((resolved["p1"].fractions[5] - 0.0).abs() <= f64::EPSILON);
+        assert!((resolved["p2"].fractions[5] - 1.0).abs() <= f64::EPSILON);
+        assert!((resolved["p3"].fractions[5] - 0.0).abs() <= f64::EPSILON);
+
+        for exchange_index in 3..6 {
+            let sum: f64 = resolved
+                .values()
+                .map(|alloc| alloc.fractions[exchange_index])
+                .sum();
+            assert!((sum - 1.0).abs() <= super::ALLOCATION_SUM_TOLERANCE);
+        }
+    }
+
+    #[test]
+    fn multi_output_legacy_output_shares_conserve_across_co_products() {
+        let rows = legacy_process();
+        let resolved =
+            all_co_product_allocations(&rows, &["a", "b"]).expect("resolve legacy co-products");
+        assert!((resolved["a"].fractions[0] - 1.0).abs() <= f64::EPSILON);
+        assert!((resolved["a"].fractions[1] - 0.0).abs() <= f64::EPSILON);
+        assert!((resolved["a"].fractions[2] - 0.7).abs() <= f64::EPSILON);
+        assert!((resolved["a"].fractions[3] - 0.7).abs() <= f64::EPSILON);
+
+        assert!((resolved["b"].fractions[0] - 0.0).abs() <= f64::EPSILON);
+        assert!((resolved["b"].fractions[1] - 1.0).abs() <= f64::EPSILON);
+        assert!((resolved["b"].fractions[2] - 0.3).abs() <= f64::EPSILON);
+        assert!((resolved["b"].fractions[3] - 0.3).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn multi_output_single_reference_preserves_undeclared_and_legacy_full_semantics() {
+        let rows = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Input"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {"allocation": {"@allocatedFraction": "100%"}}
+            }
+        ]);
+        let resolved = all_co_product_allocations(&rows, &["1"]).expect("resolve single ref");
+        assert_eq!(resolved.len(), 1);
+        assert!((resolved["1"].fractions[0] - 1.0).abs() <= f64::EPSILON);
+        assert!((resolved["1"].fractions[1] - 1.0).abs() <= f64::EPSILON);
+        assert!((resolved["1"].fractions[2] - 1.0).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn multi_output_fails_closed_on_missing_unbalanced_leaked_and_invalid_co_product_allocations() {
+        // 1. Missing allocation on a non-reference exchange in a 2-co-product process
+        let missing_alloc = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "3", "exchangeDirection": "Input"}
+        ]);
+        let err = all_co_product_allocations(&missing_alloc, &["1", "2"])
+            .expect_err("reject missing allocation on multi-output non-reference exchange");
+        assert!(err.to_string().contains("explicit co-product allocation"));
+
+        // 2. Legacy empty {} on a non-reference exchange in a 2-co-product process
+        let empty_alloc = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {"allocation": {}}
+            }
+        ]);
+        let err = all_co_product_allocations(&empty_alloc, &["1", "2"])
+            .expect_err("reject empty placeholder on multi-output non-reference exchange");
+        assert!(err.to_string().contains("explicit co-product allocation"));
+
+        // 3. Unbalanced vector (< 100%)
+        let unbalanced = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "1", "@allocatedFraction": "60"},
+                        {"@internalReferenceToCoProduct": "2", "@allocatedFraction": "35"}
+                    ]
+                }
+            }
+        ]);
+        let err = all_co_product_allocations(&unbalanced, &["1", "2"])
+            .expect_err("reject unbalanced allocation vector");
+        assert!(err.to_string().contains("100%"));
+
+        // 4. Allocation leaked to a non-reference exchange (sum across co-products < 100%)
+        let leaked = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {
+                    "allocation": [
+                        {"@internalReferenceToCoProduct": "1", "@allocatedFraction": "60"},
+                        {"@internalReferenceToCoProduct": "3", "@allocatedFraction": "40"}
+                    ]
+                }
+            }
+        ]);
+        let err = all_co_product_allocations(&leaked, &["1", "2"])
+            .expect_err("reject allocation leaked to non-reference exchange");
+        assert!(err.to_string().contains("conserve 100%"));
+
+        // 5. Targetless 100% on Input exchange when k >= 2
+        let targetless_input = json!([
+            {"@dataSetInternalID": "1", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "2", "exchangeDirection": "Output"},
+            {
+                "@dataSetInternalID": "3",
+                "exchangeDirection": "Input",
+                "allocations": {"allocation": {"@allocatedFraction": "100"}}
+            }
+        ]);
+        let err = all_co_product_allocations(&targetless_input, &["1", "2"])
+            .expect_err("reject targetless allocation when k >= 2");
+        assert!(err.to_string().contains("uniquely identifies"));
+
+        // 6. Legacy output shares missing one declared co-product
+        let legacy_missing = json!([
+            {"@dataSetInternalID": "a", "exchangeDirection": "Output", "allocations": {"allocation": {"@allocatedFraction": "100%"}}},
+            {"@dataSetInternalID": "b", "exchangeDirection": "Output"},
+            {"@dataSetInternalID": "input", "exchangeDirection": "Input"}
+        ]);
+        let err = all_co_product_allocations(&legacy_missing, &["a", "b"])
+            .expect_err("reject missing legacy output share for second co-product");
+        assert!(err.to_string().contains("legacy output share is missing"));
+
+        // 7. Empty, duplicate, or unknown reference_internal_ids
+        assert!(all_co_product_allocations(&missing_alloc, &[]).is_err());
+        assert!(all_co_product_allocations(&missing_alloc, &["1", "1"]).is_err());
+        assert!(all_co_product_allocations(&missing_alloc, &["1", "999"]).is_err());
     }
 }
