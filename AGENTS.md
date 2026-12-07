@@ -44,9 +44,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: ed31ff68b81c70f9d7469695859da010f2f456b8
-lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hint resolution, multi-output co-product allocation helper, and cross-repo RFC; default signed-flow-balance-v1, tidas-reference-allocation-v5, and ownership boundaries remain unchanged."
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
+lastReviewedNote: "Worker #406: reviewed Tier-1 P0 runtime defect fixes (UMFPACK singular cleanup, ensure_prepared recovery, result_gc dry-run termination, tidas_cli concurrent pipe draining, diagnostic SQL WITH/logging, unified short-tx snapshot_builder slot, bounded V1/V2 ZIP extraction, and S3 download timeouts/cancellation); ownership, branch policy, and public contracts remain unchanged."
 related:
   - .docpact/config.yaml
   - docs/agents/repo-validation.md

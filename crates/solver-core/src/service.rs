@@ -215,7 +215,14 @@ impl SolverService {
         let key = Self::factorization_key(data.model_version, options);
         self.cache.set_building(key.clone());
 
-        let matrices = self.builder.build(data)?;
+        let matrices = match self.builder.build(data) {
+            Ok(matrices) => matrices,
+            Err(error) => {
+                self.cache
+                    .set_failed(key.clone(), format!("matrix build failed: {error}"));
+                return Err(SolverError::DataBuilder(error));
+            }
+        };
         let validation = validate_factorization_matrix(&matrices.m, 1e-12);
 
         if validation.status == ValidationStatus::FailedInvalidStructure {
@@ -597,5 +604,30 @@ mod tests {
         assert!(solved.g.is_none());
         let h = solved.h.expect("h");
         assert_relative_eq!(h[0], 1.228_571_428_57, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn prepare_marks_cache_failed_when_data_builder_errors() {
+        let model_version = Uuid::new_v4();
+        let invalid = ModelSparseData {
+            model_version,
+            process_count: 0,
+            flow_count: 1,
+            impact_count: 1,
+            technosphere_entries: vec![],
+            biosphere_entries: vec![],
+            characterization_factors: vec![],
+        };
+
+        let service = SolverService::new();
+        let err = service
+            .prepare(&invalid, NumericOptions::default())
+            .expect_err("empty model must fail build");
+        assert!(matches!(err, crate::SolverError::DataBuilder(_)));
+        assert_eq!(
+            service.factorization_status(model_version, NumericOptions::default()),
+            Some(crate::FactorizationState::Failed),
+            "builder errors must transition cache state to Failed instead of leaving Building"
+        );
     }
 }

@@ -28,8 +28,8 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
 lastReviewedNote: "Worker #401: reviewed opt-in explicit provider hint enum additions in compiled_graph.rs; Review Admin quality diagnostic keeps default signed-flow-balance-v1 behavior and unchanged report contract."
 related:
   - AGENTS.md

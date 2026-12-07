@@ -23,8 +23,8 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-architecture.md
   - docs/agents/repo-validation.md
-lastReviewedAt: 2026-10-29
-lastReviewedCommit: 68b34422dd1384be11bddb5823c325f54e43c5a7
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
 lastReviewedNote: "Worker #315: reviewed bounded claim transport, uncertain-commit reconciliation, unchanged handler fencing and isolated PostgreSQL fault proof."
 related:
   - AGENTS.md

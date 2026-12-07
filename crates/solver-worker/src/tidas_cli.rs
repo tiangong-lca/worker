@@ -19,6 +19,8 @@ pub const TIDAS_BATCH_PROFILE: &str = "tidas-document-conformance.v1";
 pub const DEFAULT_TIDAS_VERSION: &str = "0.3.4";
 const DEFAULT_TIDAS_TIMEOUT_SECONDS: u64 = 1_800;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_TIDAS_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TIDAS_STDERR_BYTES: usize = 1024 * 1024;
 
 /// Historical reports without coverage cannot prove this profile ran. Known-invalid
 /// checks remain complete domain evidence; unresolved checks cannot authorize writes.
@@ -212,8 +214,23 @@ pub fn handshake() -> anyhow::Result<TidasHandshake> {
 }
 
 pub fn run_json(args: &[&str]) -> anyhow::Result<TidasCommandOutput> {
-    let program = binary_path();
-    let mut child = Command::new(&program)
+    run_json_with(
+        &binary_path(),
+        args,
+        timeout(),
+        MAX_TIDAS_STDOUT_BYTES,
+        MAX_TIDAS_STDERR_BYTES,
+    )
+}
+
+fn run_json_with(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> anyhow::Result<TidasCommandOutput> {
+    let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -223,15 +240,49 @@ pub fn run_json(args: &[&str]) -> anyhow::Result<TidasCommandOutput> {
                 "tidas_binary_unavailable: failed to start unified Rust tidas binary at {program}"
             )
         })?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("tidas_execution_failed: tidas stdout pipe unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("tidas_execution_failed: tidas stderr pipe unavailable"))?;
+    // Drain stdout/stderr concurrently while child runs to avoid OS pipe buffer deadlocks.
+    let stdout_thread = thread::spawn(move || read_bounded_prefix(stdout_pipe, max_stdout_bytes));
+    let stderr_thread = thread::spawn(move || read_bounded_tail(stderr_pipe, max_stderr_bytes));
+
     let started = Instant::now();
-    let status = wait_with_timeout(&mut child, timeout(), started)?;
-    let output = child
-        .wait_with_output()
-        .context("tidas_execution_failed: collect tidas process output")?;
-    debug_assert_eq!(status, output.status);
-    let stdout = String::from_utf8(output.stdout)
+    let status = match wait_with_timeout(&mut child, timeout, started) {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(err);
+        }
+    };
+    let stdout_capture = stdout_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("tidas_execution_failed: tidas stdout reader panicked"))?
+        .context("tidas_execution_failed: collect tidas stdout")?;
+    let stderr_capture = stderr_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("tidas_execution_failed: tidas stderr reader panicked"))?
+        .context("tidas_execution_failed: collect tidas stderr")?;
+    let stderr = if stderr_capture.truncated {
+        utf8_safe_tail(&stderr_capture.bytes)
+    } else {
+        String::from_utf8_lossy(&stderr_capture.bytes).into_owned()
+    };
+    if stdout_capture.truncated {
+        return Err(anyhow::anyhow!(
+            "tidas_report_invalid: tidas stdout exceeded {max_stdout_bytes} bytes (observed {} bytes; stderr: {})",
+            stdout_capture.total_bytes,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8(stdout_capture.bytes)
         .context("tidas_report_invalid: tidas stdout was not UTF-8")?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let report: Value = serde_json::from_str(stdout.trim()).with_context(|| {
         format!(
             "tidas_report_invalid: parse tidas operation report (stderr: {})",
@@ -247,6 +298,90 @@ pub fn run_json(args: &[&str]) -> anyhow::Result<TidasCommandOutput> {
     }
 
     Ok(TidasCommandOutput { report, status })
+}
+
+struct BoundedStreamCapture {
+    bytes: Vec<u8>,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+fn read_bounded_prefix(
+    mut reader: impl Read,
+    max_bytes: usize,
+) -> std::io::Result<BoundedStreamCapture> {
+    let mut bytes = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if remaining > 0 {
+            let take = count.min(remaining);
+            bytes.extend_from_slice(&chunk[..take]);
+            if take < count {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok(BoundedStreamCapture {
+        bytes,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn read_bounded_tail(
+    mut reader: impl Read,
+    max_bytes: usize,
+) -> std::io::Result<BoundedStreamCapture> {
+    let mut bytes = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if max_bytes == 0 {
+            truncated = true;
+            continue;
+        }
+        if count >= max_bytes {
+            bytes.clear();
+            bytes.extend_from_slice(&chunk[count - max_bytes..count]);
+            truncated = total_bytes > u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            continue;
+        }
+        let overflow = bytes.len().saturating_add(count).saturating_sub(max_bytes);
+        if overflow > 0 {
+            bytes.drain(..overflow);
+            truncated = true;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Ok(BoundedStreamCapture {
+        bytes,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn utf8_safe_tail(input: &[u8]) -> String {
+    let mut start = 0;
+    while start < input.len() && (input[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    String::from_utf8_lossy(&input[start..]).into_owned()
 }
 
 fn wait_with_timeout(
@@ -624,6 +759,68 @@ mod tests {
         assert_eq!(
             Some(count),
             expected.get("event_count").and_then(Value::as_u64)
+        );
+    }
+
+    #[test]
+    fn run_json_drains_large_stdout_and_stderr_without_pipe_deadlock() {
+        // Emit >256 KiB to both stderr and stdout (far exceeding the 64 KiB OS pipe buffer).
+        // Before concurrent pipe draining, waiting for exit first deadlocked until timeout.
+        let script = r#"
+pad=$(printf '%262144s' '' | tr ' ' 'x')
+printf '%s\n' "$pad" >&2
+printf '{"schema_version":"tidas.operation-report.v1","command":"ruleset","status":"succeeded","exit_class":"success","completeness":"complete","summary":{"pad":"%s"},"diagnostics":[],"artifacts":[],"next_actions":[]}\n' "$pad"
+"#;
+        let output = run_json_with(
+            "/bin/sh",
+            &["-c", script],
+            Duration::from_secs(5),
+            MAX_TIDAS_STDOUT_BYTES,
+            MAX_TIDAS_STDERR_BYTES,
+        )
+        .expect("large stdout/stderr should drain without deadlocking");
+        assert!(output.status.success());
+        assert_eq!(
+            output
+                .report
+                .pointer("/summary/pad")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(262_144)
+        );
+    }
+
+    #[test]
+    fn run_json_rejects_stdout_exceeding_capture_cap_without_deadlock() {
+        let script = r"printf '%131072s' '' | tr ' ' 'a'";
+        let err = run_json_with(
+            "/bin/sh",
+            &["-c", script],
+            Duration::from_secs(5),
+            4096,
+            4096,
+        )
+        .expect_err("oversized stdout must fail cleanly");
+        assert!(
+            err.to_string()
+                .contains("tidas_report_invalid: tidas stdout exceeded 4096 bytes"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn run_json_kills_timed_out_child_process() {
+        let err = run_json_with(
+            "/bin/sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(150),
+            MAX_TIDAS_STDOUT_BYTES,
+            MAX_TIDAS_STDERR_BYTES,
+        )
+        .expect_err("sleeping child must time out");
+        assert!(
+            err.to_string().contains("tidas_timeout"),
+            "unexpected error: {err:#}"
         );
     }
 }

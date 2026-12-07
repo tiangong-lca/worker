@@ -36,9 +36,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: ed31ff68b81c70f9d7469695859da010f2f456b8
-lastReviewedNote: "Worker #401: documented opt-in explicit defaultProvider resolution, multi-output co-product allocation helper, and cross-repo RFC while keeping default signed-flow-balance-v1 and tidas-reference-allocation-v5 unchanged."
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
+lastReviewedNote: "Worker #406: updated snapshot_builder concurrency baseline to document the unified short-transaction worker_jobs phase-lease slot across all four builder paths and reviewed Tier-1 P0 runtime reliability fixes."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
@@ -258,7 +258,7 @@ Calculation Bundle reads exact release evidence from the current integrity-bound
 - Solve result persistence is S3-only; treat `lca_results` as artifact metadata plus diagnostics, not as an inline result store.
 - The worker uses a main DB pool plus an optional control-plane pool. The main pool is configured through `DATABASE_URL` / `CONN`, `DB_MAX_CONNECTIONS`, `DB_MIN_CONNECTIONS`, and `DB_ACQUIRE_TIMEOUT_SECONDS`; it must remain on a session/direct connection or session pooler when compute paths use SQLx bound queries. Supabase's known `:6543` transaction endpoint is rejected for the main pool at startup. The control-plane pool is configured through `QUEUE_DATABASE_URL` / `QUEUE_CONN`, `QUEUE_DB_MAX_CONNECTIONS`, `QUEUE_DB_MIN_CONNECTIONS`, and `QUEUE_DB_ACQUIRE_TIMEOUT_SECONDS`; it owns worker-job claim, heartbeat, terminal-result RPCs, and pgmq read/archive traffic. If no queue URL is set it reuses the main pool.
 - `WORKER_ID`, `WORKER_JOBS_CLAIM_LIMIT`, and `WORKER_JOBS_LEASE_SECONDS` control solver `worker_jobs` claim diagnostics, batch size, and lease renewal. `TOKIO_WORKER_THREADS` may override solver executor parallelism only with an integer of at least two; unset uses `max(available_parallelism, 2)`. Keep the lease longer than a normal solve/snapshot heartbeat interval and use `BUILD_SNAPSHOT_MAX_CONCURRENCY` for actual snapshot build throttling.
-- `build_snapshot` is globally throttled with a PostgreSQL transaction-level advisory lock (`BUILD_SNAPSHOT_MAX_CONCURRENCY`, default `1`) across worker instances; keep `WORKER_VT_SECONDS` larger than the worst-case lock wait plus build time.
+- `snapshot_builder` execution across `lca.build_snapshot`, `review.quality_diagnostic`, `lcia.scope_closure_check`, and legacy live `lcia_result.package_build` is globally throttled via the short-transaction `worker_jobs` phase-lease slot (`phase = 'build_snapshot'`, bounded by `BUILD_SNAPSHOT_MAX_CONCURRENCY`, default `1`, serialized only during millisecond-level slot acquisition with `pg_try_advisory_xact_lock`, and released by transitioning phase on builder exit so no DB transaction stays idle during builds).
 - Runtime SQLx queries use non-persistent prepared statements so the worker does not reuse named prepared statements across PostgreSQL session reuse boundaries. Worker-job control-plane RPCs and high-frequency pgmq polling/archive operations use the control-plane pool plus simple-query SQL, so they can run through Supabase's 6543 transaction pooler without moving compute, package, snapshot, or artifact queries onto that pooler. Terminal-result writes retry only bounded database/transport failures; an identical same-lease database replay is idempotent.
 - Snapshot-builder local reports under `reports/snapshot-coverage` are guarded optional diagnostics, not durable artifacts. `SNAPSHOT_REPORT_MODE`, `SNAPSHOT_REPORT_RETENTION_DAYS`, `SNAPSHOT_REPORT_MAX_FILES`, and `SNAPSHOT_REPORT_MIN_FREE_BYTES` control local report writes, retention, and low-disk skipping; object-store snapshot artifacts remain the durable compute payload.
 - Queue enqueue and protected writes stay on service-side runtime paths guarded by existing RLS and `service_role` boundaries.

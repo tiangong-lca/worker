@@ -110,14 +110,41 @@ async fn run_gc(
     store: &ObjectStoreClient,
     cli: &Cli,
 ) -> anyhow::Result<GcTotals> {
+    run_gc_with(
+        cli.batch_size,
+        cli.max_batches,
+        cli.dry_run,
+        |batch_size| fetch_gc_candidates(pool, batch_size),
+        |artifact_url| async move { store.delete_object_url(&artifact_url).await },
+        |ids| delete_results_by_ids(pool, ids),
+    )
+    .await
+}
+
+async fn run_gc_with<Fetch, FetchFut, DeleteObj, DeleteObjFut, DeleteDb, DeleteDbFut>(
+    batch_size: i64,
+    max_batches: Option<i64>,
+    dry_run: bool,
+    mut fetch_candidates: Fetch,
+    mut delete_object: DeleteObj,
+    mut delete_db_rows: DeleteDb,
+) -> anyhow::Result<GcTotals>
+where
+    Fetch: FnMut(i64) -> FetchFut,
+    FetchFut: std::future::Future<Output = anyhow::Result<Vec<GcCandidate>>>,
+    DeleteObj: FnMut(String) -> DeleteObjFut,
+    DeleteObjFut: std::future::Future<Output = anyhow::Result<()>>,
+    DeleteDb: FnMut(Vec<Uuid>) -> DeleteDbFut,
+    DeleteDbFut: std::future::Future<Output = anyhow::Result<u64>>,
+{
     let mut totals = GcTotals::default();
     loop {
-        if let Some(limit) = cli.max_batches
+        if let Some(limit) = max_batches
             && totals.batches >= limit
         {
             break;
         }
-        let candidates = fetch_gc_candidates(pool, cli.batch_size).await?;
+        let candidates = fetch_candidates(batch_size).await?;
         if candidates.is_empty() {
             break;
         }
@@ -125,19 +152,21 @@ async fn run_gc(
         totals.total_candidates += u64::try_from(candidates.len())
             .map_err(|_| anyhow::anyhow!("candidate count overflow"))?;
 
-        if cli.dry_run {
+        if dry_run {
             for c in &candidates {
                 println!(
                     "[dry-run] candidate result_id={} url={}",
                     c.result_id, c.artifact_url
                 );
             }
-            continue;
+            // Dry-run does not delete rows or advance a cursor; stop after printing the preview batch.
+            break;
         }
 
         let mut deletable_ids = Vec::with_capacity(candidates.len());
         for c in candidates {
-            match store.delete_object_url(&c.artifact_url).await {
+            let artifact_url = c.artifact_url;
+            match delete_object(artifact_url.clone()).await {
                 Ok(()) => {
                     deletable_ids.push(c.result_id);
                     totals.total_s3_deleted += 1;
@@ -146,7 +175,7 @@ async fn run_gc(
                     totals.total_s3_failed += 1;
                     eprintln!(
                         "[warn] delete object failed result_id={} url={} error={err}",
-                        c.result_id, c.artifact_url
+                        c.result_id, artifact_url
                     );
                 }
             }
@@ -160,7 +189,7 @@ async fn run_gc(
             break;
         }
 
-        let deleted = delete_results_by_ids(pool, deletable_ids).await?;
+        let deleted = delete_db_rows(deletable_ids).await?;
         totals.total_db_deleted += deleted;
         println!("[info] batch={} db_deleted={deleted}", totals.batches);
     }
@@ -297,5 +326,94 @@ mod tests {
             !GC_CANDIDATE_QUERY.contains("lca_jobs AS j"),
             "result_gc must not depend on the retired legacy lca_jobs table"
         );
+    }
+
+    #[tokio::test]
+    async fn dry_run_terminates_after_single_preview_batch_without_max_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        use super::{GcCandidate, run_gc_with};
+
+        let fetch_calls = AtomicUsize::new(0);
+        let candidates = vec![
+            GcCandidate {
+                result_id: Uuid::from_u128(1),
+                artifact_url: "https://example.invalid/r1".to_owned(),
+            },
+            GcCandidate {
+                result_id: Uuid::from_u128(2),
+                artifact_url: "https://example.invalid/r2".to_owned(),
+            },
+        ];
+
+        let totals = run_gc_with(
+            200,
+            None,
+            true,
+            |_| {
+                let calls = fetch_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let batch = candidates.clone();
+                async move {
+                    anyhow::ensure!(calls <= 1, "dry-run must not re-query in an infinite loop");
+                    Ok(batch)
+                }
+            },
+            |_| async { panic!("dry-run must not delete S3 objects") },
+            |_| async { panic!("dry-run must not delete DB rows") },
+        )
+        .await
+        .expect("dry-run should terminate cleanly");
+
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(totals.batches, 1);
+        assert_eq!(totals.total_candidates, 2);
+        assert_eq!(totals.total_s3_deleted, 0);
+        assert_eq!(totals.total_db_deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn execute_mode_processes_multiple_batches_until_empty() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use uuid::Uuid;
+
+        use super::{GcCandidate, run_gc_with};
+
+        let batches = Mutex::new(VecDeque::from([
+            vec![
+                GcCandidate {
+                    result_id: Uuid::from_u128(10),
+                    artifact_url: "https://example.invalid/r10".to_owned(),
+                },
+                GcCandidate {
+                    result_id: Uuid::from_u128(11),
+                    artifact_url: "https://example.invalid/r11".to_owned(),
+                },
+            ],
+            vec![GcCandidate {
+                result_id: Uuid::from_u128(12),
+                artifact_url: "https://example.invalid/r12".to_owned(),
+            }],
+        ]));
+
+        let totals = run_gc_with(
+            2,
+            None,
+            false,
+            |_| {
+                let next = batches.lock().unwrap().pop_front().unwrap_or_default();
+                async move { Ok(next) }
+            },
+            |_| async { Ok(()) },
+            |ids| async move { Ok(u64::try_from(ids.len()).unwrap()) },
+        )
+        .await
+        .expect("execute mode should drain all batches");
+
+        assert_eq!(totals.batches, 2);
+        assert_eq!(totals.total_candidates, 3);
+        assert_eq!(totals.total_s3_deleted, 3);
+        assert_eq!(totals.total_db_deleted, 3);
     }
 }

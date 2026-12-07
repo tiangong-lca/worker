@@ -4881,6 +4881,11 @@ pub async fn execute_scope_closure_job(
                 binding: serde_json::to_value(discovery_binding)?,
                 data_snapshot: input.data_snapshot_manifest.clone(),
             },
+            crate::db::BuildSnapshotWorkerLease {
+                worker_job_id,
+                lease_token,
+                lease_seconds,
+            },
         )
         .await;
         match discovery_execution {
@@ -5005,6 +5010,11 @@ pub async fn execute_scope_closure_job(
                 mode: ScopeClosureSnapshotBuilderMode::Build,
                 binding: serde_json::to_value(&binding)?,
                 data_snapshot: input.data_snapshot_manifest.clone(),
+            },
+            crate::db::BuildSnapshotWorkerLease {
+                worker_job_id,
+                lease_token,
+                lease_seconds,
             },
         )
         .await

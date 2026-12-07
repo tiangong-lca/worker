@@ -24,7 +24,9 @@ const MULTIPART_UPLOAD_PART_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const XML_CONTENT_TYPE: &str = "application/xml";
 const DEFAULT_OBJECT_TRANSFER_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 const FILE_HASH_BUFFER_BYTES: usize = 1024 * 1024;
+const DEFAULT_OBJECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_OBJECT_REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
+const DEFAULT_OBJECT_READ_TIMEOUT: Duration = DEFAULT_OBJECT_REQUEST_TIMEOUT;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 type HmacSha256 = Hmac<Sha256>;
@@ -233,8 +235,13 @@ impl ObjectStoreClient {
             secret_access_key,
             session_token,
             max_upload_bytes,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(DEFAULT_OBJECT_CONNECT_TIMEOUT)
+                .read_timeout(DEFAULT_OBJECT_READ_TIMEOUT)
+                .build()?,
             signed_download_client: reqwest::Client::builder()
+                .connect_timeout(DEFAULT_OBJECT_CONNECT_TIMEOUT)
+                .read_timeout(DEFAULT_OBJECT_READ_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
@@ -591,7 +598,13 @@ impl ObjectStoreClient {
     ) -> anyhow::Result<ObjectTransferResult> {
         validate_transfer_options(&options)?;
         options.cancellation.check("download_preflight")?;
-        let mut response = self.download_response(object_url).await?;
+        let mut response = await_cancellable_request(
+            self.download_response(object_url),
+            &options.cancellation,
+            options.request_timeout,
+            "download_response",
+        )
+        .await?;
         if let Some(content_length) = response.content_length() {
             ensure_artifact_limit("objectDownloadBytes", content_length, options.max_bytes)?;
         }
@@ -605,7 +618,19 @@ impl ObjectStoreClient {
         let mut partial = NamedTempFile::new_in(parent)?;
         let mut hasher = Sha256::new();
         let mut byte_size = 0_u64;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = await_cancellable_request(
+            async {
+                response
+                    .chunk()
+                    .await
+                    .map_err(|err| anyhow::Error::new(err.without_url()))
+            },
+            &options.cancellation,
+            options.request_timeout,
+            "download_stream",
+        )
+        .await?
+        {
             options.cancellation.check("download_stream")?;
             byte_size = byte_size
                 .checked_add(u64::try_from(chunk.len())?)
@@ -2283,5 +2308,134 @@ mod tests {
                 .any(|line| line.starts_with("DELETE ") && line.contains("uploadId=upload-1")),
             "multipart cancellation must issue AbortMultipartUpload: {requests:?}"
         );
+    }
+
+    fn spawn_stalled_download_server(
+        partial_response: Option<&'static str>,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled download server");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local address"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept stalled client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let _ = read_download_request(&mut stream);
+            if let Some(prefix) = partial_response {
+                let _ = stream.write_all(prefix.as_bytes());
+                let _ = stream.flush();
+            }
+            while !stopped.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        (endpoint, stop, handle)
+    }
+
+    #[tokio::test]
+    async fn download_to_file_times_out_when_response_headers_stall() {
+        let (endpoint, stop, server) = spawn_stalled_download_server(None);
+        let temp = tempdir().expect("tempdir");
+        let destination = temp.path().join("stalled-headers.bin");
+        let client = test_client(&endpoint);
+        let err = client
+            .download_object_key_to_file(
+                "stalled/headers.bin",
+                &destination,
+                ObjectTransferOptions::new(1024).with_request_timeout(Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("stalled response headers must time out");
+        stop.store(true, Ordering::Release);
+        server.join().expect("server thread");
+
+        assert!(
+            err.to_string()
+                .contains("timed out during download_response"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !destination.exists(),
+            "destination file must not exist after header timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_to_file_times_out_when_body_stream_stalls() {
+        let (endpoint, stop, server) = spawn_stalled_download_server(Some(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+        ));
+        let temp = tempdir().expect("tempdir");
+        let destination = temp.path().join("stalled-stream.bin");
+        let client = test_client(&endpoint);
+        let err = client
+            .download_object_key_to_file(
+                "stalled/stream.bin",
+                &destination,
+                ObjectTransferOptions::new(1024).with_request_timeout(Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("stalled body stream must time out");
+        stop.store(true, Ordering::Release);
+        server.join().expect("server thread");
+
+        assert!(
+            err.to_string().contains("timed out during download_stream"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !destination.exists(),
+            "partial download must never be published on stream timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_to_file_honors_cancellation_during_stalled_response_and_stream() {
+        for (partial, expected_stage) in [
+            (None, "download_response"),
+            (
+                Some("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello"),
+                "download_stream",
+            ),
+        ] {
+            let (endpoint, stop, server) = spawn_stalled_download_server(partial);
+            let temp = tempdir().expect("tempdir");
+            let destination = temp.path().join("cancelled.bin");
+            let cancellation = CancellationToken::default();
+            let canceller = cancellation.clone();
+            let cancel_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                canceller.cancel();
+            });
+
+            let err = test_client(&endpoint)
+                .download_object_key_to_file(
+                    "stalled/cancelled.bin",
+                    &destination,
+                    ObjectTransferOptions::new(1024)
+                        .with_cancellation(cancellation)
+                        .with_request_timeout(Duration::from_secs(10)),
+                )
+                .await
+                .expect_err("cancellation must interrupt stalled download");
+            cancel_task.await.expect("cancel task");
+            stop.store(true, Ordering::Release);
+            server.join().expect("server thread");
+
+            let resource_err = err
+                .downcast_ref::<ResourceError>()
+                .expect("cancellation must return ResourceError");
+            assert_eq!(resource_err.error_code(), "operation_cancelled");
+            assert!(
+                err.to_string().contains(expected_stage),
+                "expected stage {expected_stage}, got: {err:#}"
+            );
+            assert!(
+                !destination.exists(),
+                "cancelled download must not publish destination"
+            );
+        }
     }
 }

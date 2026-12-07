@@ -274,7 +274,18 @@ async fn execute_diagnostic(
             })),
         )
         .await?;
-    let snapshot = match run_snapshot_with_heartbeat(state, job.id, &scope, progress).await {
+    let snapshot = match db::run_review_quality_diagnostic_snapshot_builder(
+        state,
+        job.id,
+        scope.process_roots.as_slice(),
+        db::BuildSnapshotWorkerLease {
+            worker_job_id: job.id,
+            lease_token: progress.lease_token(),
+            lease_seconds: progress.lease_seconds(),
+        },
+    )
+    .await
+    {
         Ok(snapshot) => snapshot,
         Err(error) => {
             if let Some(execution) = snapshot_not_evaluable_execution(job, request, &scope, &error)
@@ -335,35 +346,6 @@ async fn execute_diagnostic(
             }
         }),
     })
-}
-
-async fn run_snapshot_with_heartbeat(
-    state: &AppState,
-    snapshot_id: Uuid,
-    scope: &PendingReviewScope,
-    progress: &WorkerJobProgress<'_>,
-) -> anyhow::Result<db::SnapshotBuilderExecution> {
-    let build = db::run_review_quality_diagnostic_snapshot_builder(
-        state,
-        snapshot_id,
-        scope.process_roots.as_slice(),
-    );
-    let mut build = Box::pin(build);
-    loop {
-        tokio::select! {
-            result = &mut build => return result,
-            () = sleep(Duration::from_secs(5)) => {
-                progress.heartbeat(
-                    "building_pending_review_matrix",
-                    0.40,
-                    Some(json!({
-                        "pendingProcessCount": scope.process_roots.len(),
-                        "snapshotBuilder": { "running": true }
-                    })),
-                ).await?;
-            }
-        }
-    }
 }
 
 async fn fetch_pending_review_scope(

@@ -7,13 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::pgbouncer_sqlx::{self as sqlx, PgPool, Postgres, Row, Transaction};
+use crate::pgbouncer_sqlx::{self as sqlx, PgPool, Row};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use solver_core::{
-    ModelSparseData, NumericOptions, PrepareResult, SolveBatchResult, SolveComputationTiming,
-    SolveOptions, SolveResult, SolverService,
+    FactorizationState, ModelSparseData, NumericOptions, PrepareResult, SolveBatchResult,
+    SolveComputationTiming, SolveOptions, SolveResult, SolverService,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -102,20 +102,18 @@ WITH _service_role AS (
     SELECT set_config('request.jwt.claim.role', 'service_role', true)
 ),
 _lock AS (
-    SELECT pg_advisory_xact_lock($5)
+    SELECT pg_try_advisory_xact_lock($5) AS acquired
     FROM _service_role
 ),
 active_builds AS (
     SELECT count(active.id)::integer AS active_build_count
     FROM _lock
     LEFT JOIN private.worker_jobs AS active
-      ON active.worker_runtime = 'calculator'
-     AND active.worker_queue = 'solver'
-     AND active.job_kind = 'lca.build_snapshot'
-     AND active.status = 'running'
+      ON active.status = 'running'
      AND active.phase = 'build_snapshot'
      AND active.lease_expires_at >= NOW()
      AND active.id <> $1
+    WHERE _lock.acquired
 ),
 updated AS (
     UPDATE private.worker_jobs AS job
@@ -125,8 +123,9 @@ updated AS (
            heartbeat_at = NOW(),
            lease_expires_at = NOW() + ($4::integer * interval '1 second'),
            updated_at = NOW()
-      FROM active_builds
-     WHERE job.id = $1
+      FROM _lock, active_builds
+     WHERE _lock.acquired
+       AND job.id = $1
        AND job.lease_token is not distinct from $2
        AND job.status = 'running'
        AND job.lease_expires_at >= NOW()
@@ -152,14 +151,12 @@ fn pgmq_queue_name_literal(queue_name: &str) -> anyhow::Result<String> {
 }
 
 struct BuildSnapshotLockGuard {
-    tx: Option<Transaction<'static, Postgres>>,
-    key: Option<i64>,
-    slot: Option<u32>,
+    key: i64,
+    slot: u32,
     wait_sec: f64,
     max_concurrency: u32,
     acquired_at: Instant,
-    strategy: &'static str,
-    worker_lease: Option<BuildSnapshotWorkerLease>,
+    worker_lease: BuildSnapshotWorkerLease,
 }
 
 #[derive(Debug, Clone)]
@@ -171,72 +168,51 @@ pub(crate) struct BuildSnapshotWorkerLease {
 
 impl BuildSnapshotLockGuard {
     fn diagnostics(&self) -> Value {
-        let mut diagnostics = serde_json::json!({
+        serde_json::json!({
             "enabled": true,
-            "strategy": self.strategy,
+            "strategy": "worker_jobs_phase_lease",
             "max_concurrency": self.max_concurrency,
             "wait_sec": self.wait_sec,
             "hold_sec": self.acquired_at.elapsed().as_secs_f64(),
-        });
-        if let Some(payload) = diagnostics.as_object_mut() {
-            if let Some(key) = self.key {
-                payload.insert("lock_key".to_owned(), serde_json::json!(key));
-            }
-            if let Some(slot) = self.slot {
-                payload.insert("slot".to_owned(), serde_json::json!(slot));
-            }
-            if let Some(lease) = &self.worker_lease {
-                payload.insert(
-                    "worker_job_id".to_owned(),
-                    serde_json::json!(lease.worker_job_id),
-                );
-                payload.insert(
-                    "lease_token".to_owned(),
-                    serde_json::json!(lease.lease_token),
-                );
-                payload.insert(
-                    "lease_seconds".to_owned(),
-                    serde_json::json!(lease.lease_seconds),
-                );
-            }
-        }
-        diagnostics
+            "lock_key": self.key,
+            "slot": self.slot,
+            "worker_job_id": self.worker_lease.worker_job_id,
+            "lease_token": self.worker_lease.lease_token,
+            "lease_seconds": self.worker_lease.lease_seconds,
+        })
     }
 
-    async fn release(mut self) -> anyhow::Result<()> {
-        let Some(tx) = self.tx.take() else {
-            return Ok(());
-        };
-
+    async fn release(
+        self,
+        pool: &PgPool,
+        release_phase: &'static str,
+        release_progress: f64,
+        diagnostics: Value,
+    ) -> anyhow::Result<()> {
         let hold_sec = self.acquired_at.elapsed().as_secs_f64();
-        tx.commit().await?;
+        crate::worker_jobs::heartbeat_worker_job(
+            pool,
+            self.worker_lease.worker_job_id,
+            self.worker_lease.lease_token,
+            release_phase,
+            release_progress,
+            Some(serde_json::json!({
+                "build_snapshot_lock": diagnostics,
+            })),
+            self.worker_lease.lease_seconds.clamp(1, 86_400),
+        )
+        .await?;
         info!(
-            lock_key = ?self.key,
-            slot = ?self.slot,
+            worker_job_id = %self.worker_lease.worker_job_id,
+            lock_key = self.key,
+            slot = self.slot,
             max_concurrency = self.max_concurrency,
             wait_sec = self.wait_sec,
             hold_sec,
-            release_path = "explicit",
-            "released build_snapshot transaction advisory lock"
+            release_phase,
+            "released build_snapshot worker_jobs lease slot"
         );
         Ok(())
-    }
-}
-
-impl Drop for BuildSnapshotLockGuard {
-    fn drop(&mut self) {
-        if self.tx.is_some() {
-            let hold_sec = self.acquired_at.elapsed().as_secs_f64();
-            warn!(
-                lock_key = ?self.key,
-                slot = ?self.slot,
-                max_concurrency = self.max_concurrency,
-                wait_sec = self.wait_sec,
-                hold_sec,
-                release_path = "drop",
-                "build_snapshot transaction advisory lock guard dropped before explicit release"
-            );
-        }
     }
 }
 
@@ -379,50 +355,6 @@ async fn connect_pool(
         .await
 }
 
-async fn acquire_build_snapshot_lock(
-    pool: &PgPool,
-    max_concurrency: u32,
-    poll_interval: Duration,
-) -> anyhow::Result<BuildSnapshotLockGuard> {
-    let started = Instant::now();
-    let max_concurrency = max_concurrency.max(1);
-    let poll_interval = poll_interval.max(Duration::from_millis(100));
-
-    loop {
-        for slot in 0..max_concurrency {
-            let key = BUILD_SNAPSHOT_ADVISORY_LOCK_BASE + i64::from(slot);
-            let mut tx = pool.begin().await?;
-            let acquired = sqlx::query_scalar::<bool>("SELECT pg_try_advisory_xact_lock($1)")
-                .bind(key)
-                .fetch_one(&mut *tx)
-                .await?;
-            if acquired {
-                let wait_sec = started.elapsed().as_secs_f64();
-                info!(
-                    lock_key = key,
-                    slot,
-                    max_concurrency,
-                    wait_sec,
-                    "acquired build_snapshot transaction advisory lock"
-                );
-                return Ok(BuildSnapshotLockGuard {
-                    tx: Some(tx),
-                    key: Some(key),
-                    slot: Some(slot),
-                    wait_sec,
-                    max_concurrency,
-                    acquired_at: Instant::now(),
-                    strategy: "postgres_transaction_advisory_lock",
-                    worker_lease: None,
-                });
-            }
-            tx.rollback().await?;
-        }
-
-        sleep(poll_interval).await;
-    }
-}
-
 async fn acquire_build_snapshot_worker_jobs_slot(
     pool: &PgPool,
     max_concurrency: u32,
@@ -463,14 +395,12 @@ async fn acquire_build_snapshot_worker_jobs_slot(
                 "acquired build_snapshot worker_jobs lease slot"
             );
             return Ok(BuildSnapshotLockGuard {
-                tx: None,
-                key: Some(BUILD_SNAPSHOT_ADVISORY_LOCK_BASE),
-                slot: Some(active_build_count.max(0).cast_unsigned()),
+                key: BUILD_SNAPSHOT_ADVISORY_LOCK_BASE,
+                slot: active_build_count.max(0).cast_unsigned(),
                 wait_sec,
                 max_concurrency,
                 acquired_at: Instant::now(),
-                strategy: "worker_jobs_phase_lease",
-                worker_lease: Some(lease),
+                worker_lease: lease,
             });
         }
 
@@ -493,6 +423,67 @@ async fn acquire_build_snapshot_worker_jobs_slot(
         )
         .await?;
         sleep(poll_interval).await;
+    }
+}
+
+async fn run_snapshot_builder_with_slot<F>(
+    state: &AppState,
+    lease: &BuildSnapshotWorkerLease,
+    heartbeat_progress: f64,
+    release_phase: &'static str,
+    release_progress: f64,
+    build_future: F,
+) -> anyhow::Result<(SnapshotBuilderExecution, Value)>
+where
+    F: Future<Output = anyhow::Result<SnapshotBuilderExecution>>,
+{
+    let lock_guard = acquire_build_snapshot_worker_jobs_slot(
+        &state.queue_pool,
+        state.build_snapshot_max_concurrency,
+        state.build_snapshot_lock_poll_interval,
+        lease.clone(),
+    )
+    .await?;
+    let mut build_snapshot_lock = lock_guard.diagnostics();
+    if let Some(lock_payload) = build_snapshot_lock.as_object_mut() {
+        lock_payload.insert("waiting".to_owned(), Value::Bool(false));
+    }
+    let executed_result = run_snapshot_builder_job_with_worker_heartbeat(
+        &state.queue_pool,
+        lease,
+        heartbeat_progress,
+        build_snapshot_lock,
+        build_future,
+    )
+    .await;
+    let mut completed_build_snapshot_lock = lock_guard.diagnostics();
+    if let Some(lock_payload) = completed_build_snapshot_lock.as_object_mut() {
+        lock_payload.insert("waiting".to_owned(), Value::Bool(false));
+    }
+    let release_result = lock_guard
+        .release(
+            &state.queue_pool,
+            release_phase,
+            release_progress,
+            completed_build_snapshot_lock.clone(),
+        )
+        .await;
+    match executed_result {
+        Ok(executed) => {
+            release_result.map_err(|err| {
+                anyhow::anyhow!("failed to release build_snapshot worker_jobs slot: {err}")
+            })?;
+            Ok((executed, completed_build_snapshot_lock))
+        }
+        Err(err) => {
+            if let Err(release_err) = release_result {
+                warn!(
+                    error = %release_err,
+                    "failed to release build_snapshot worker_jobs slot after builder failure"
+                );
+            }
+            Err(err)
+        }
     }
 }
 
@@ -1670,16 +1661,11 @@ async fn handle_job_payload_with_worker_lease(
             method_version,
             no_lcia,
         } => {
-            if data_scope.is_some() && build_snapshot_worker_lease.is_none() {
-                return Err(anyhow::anyhow!(
-                    "versioned snapshot scope requires authenticated worker_jobs context"
-                ));
-            }
-            let lock_strategy = if build_snapshot_worker_lease.is_some() {
-                "worker_jobs_phase_lease"
-            } else {
-                "postgres_transaction_advisory_lock"
-            };
+            let lease = build_snapshot_worker_lease.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "build_snapshot requires authenticated worker_jobs context; legacy lca_jobs lock path is retired"
+                )
+            })?;
             let running_db_write_sec = update_job_status_for_backend(
                 &state.pool,
                 lifecycle_backend,
@@ -1690,46 +1676,10 @@ async fn handle_job_payload_with_worker_lease(
                     "snapshot_id": snapshot_id,
                     "build_snapshot_lock": {
                         "enabled": true,
-                        "strategy": lock_strategy,
+                        "strategy": "worker_jobs_phase_lease",
                         "max_concurrency": state.build_snapshot_max_concurrency,
                         "waiting": true,
                     },
-                }),
-            )
-            .await?;
-
-            let lock_guard = match build_snapshot_worker_lease.clone() {
-                Some(lease) => {
-                    acquire_build_snapshot_worker_jobs_slot(
-                        &state.queue_pool,
-                        state.build_snapshot_max_concurrency,
-                        state.build_snapshot_lock_poll_interval,
-                        lease,
-                    )
-                    .await?
-                }
-                None => {
-                    acquire_build_snapshot_lock(
-                        &state.pool,
-                        state.build_snapshot_max_concurrency,
-                        state.build_snapshot_lock_poll_interval,
-                    )
-                    .await?
-                }
-            };
-            let mut build_snapshot_lock = lock_guard.diagnostics();
-            if let Some(lock_payload) = build_snapshot_lock.as_object_mut() {
-                lock_payload.insert("waiting".to_owned(), Value::Bool(false));
-            }
-            let _lock_running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({
-                    "phase": "build_snapshot",
-                    "snapshot_id": snapshot_id,
-                    "build_snapshot_lock": build_snapshot_lock,
                 }),
             )
             .await?;
@@ -1785,43 +1735,15 @@ async fn handle_job_payload_with_worker_lease(
                 None,
                 no_lcia.unwrap_or(false),
             );
-            let executed_result = match build_snapshot_worker_lease.as_ref() {
-                Some(lease) => {
-                    run_snapshot_builder_job_with_worker_heartbeat(
-                        &state.queue_pool,
-                        lease,
-                        build_snapshot_lock.clone(),
-                        build_future,
-                    )
-                    .await
-                }
-                None => build_future.await,
-            };
-            let mut completed_build_snapshot_lock = lock_guard.diagnostics();
-            if let Some(lock_payload) = completed_build_snapshot_lock.as_object_mut() {
-                lock_payload.insert("waiting".to_owned(), Value::Bool(false));
-            }
-            let release_result = lock_guard.release().await;
-            let executed = match executed_result {
-                Ok(executed) => {
-                    if let Err(err) = release_result {
-                        return Err(anyhow::anyhow!(
-                            "failed to release build_snapshot advisory lock: {err}"
-                        ));
-                    }
-                    executed
-                }
-                Err(err) => {
-                    if let Err(release_err) = release_result {
-                        warn!(
-                            error = %release_err,
-                            "failed to release build_snapshot advisory lock after builder failure"
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            let build_snapshot_lock = completed_build_snapshot_lock;
+            let (executed, build_snapshot_lock) = run_snapshot_builder_with_slot(
+                state,
+                &lease,
+                0.20,
+                "publishing_snapshot",
+                0.85,
+                build_future,
+            )
+            .await?;
 
             let resolved_snapshot_id = executed.resolved_snapshot_id;
             let build_timing_sec = executed.build_timing_sec.clone();
@@ -1840,31 +1762,29 @@ async fn handle_job_payload_with_worker_lease(
             } else {
                 None
             };
-            if let Some(lease) = &build_snapshot_worker_lease {
-                crate::worker_jobs::heartbeat_worker_job(
-                    &state.queue_pool,
-                    lease.worker_job_id,
-                    lease.lease_token,
-                    "build_snapshot",
-                    0.90,
-                    Some(serde_json::json!({
-                        "build_snapshot_lock": build_snapshot_lock.clone(),
-                        "publishing": true,
-                        "build_snapshot_result": {
-                            "requested_snapshot_id": snapshot_id,
-                            "resolved_snapshot_id": resolved_snapshot_id,
-                            "calculation_evidence": calculation_evidence.clone(),
-                        },
-                    })),
-                    lease.lease_seconds.clamp(1, 86_400),
+            crate::worker_jobs::heartbeat_worker_job(
+                &state.queue_pool,
+                lease.worker_job_id,
+                lease.lease_token,
+                "publishing_snapshot",
+                0.90,
+                Some(serde_json::json!({
+                    "build_snapshot_lock": build_snapshot_lock.clone(),
+                    "publishing": true,
+                    "build_snapshot_result": {
+                        "requested_snapshot_id": snapshot_id,
+                        "resolved_snapshot_id": resolved_snapshot_id,
+                        "calculation_evidence": calculation_evidence.clone(),
+                    },
+                })),
+                lease.lease_seconds.clamp(1, 86_400),
+            )
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "build_snapshot worker_jobs lease heartbeat failed before publish: {err}"
                 )
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "build_snapshot worker_jobs lease heartbeat failed before publish: {err}"
-                    )
-                })?;
-            }
+            })?;
             if resolved_snapshot_id != snapshot_id {
                 set_legacy_lca_job_snapshot_id_for_backend(
                     &state.pool,
@@ -1933,15 +1853,26 @@ pub async fn ensure_prepared(
     snapshot_id: Uuid,
     print_level: f64,
 ) -> anyhow::Result<()> {
-    if state
-        .solver
-        .factorization_status(snapshot_id, NumericOptions { print_level })
-        .is_none()
-    {
-        let data = fetch_snapshot_sparse_data(state, snapshot_id).await?;
-        let _ = state
-            .solver
-            .prepare(&data, NumericOptions { print_level })?;
+    ensure_prepared_with(&state.solver, snapshot_id, print_level, || {
+        fetch_snapshot_sparse_data(state, snapshot_id)
+    })
+    .await
+}
+
+async fn ensure_prepared_with<F, Fut>(
+    solver: &SolverService,
+    snapshot_id: Uuid,
+    print_level: f64,
+    fetch_data: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<ModelSparseData>>,
+{
+    let options = NumericOptions { print_level };
+    if solver.factorization_status(snapshot_id, options) != Some(FactorizationState::Ready) {
+        let data = fetch_data().await?;
+        let _ = solver.prepare(&data, options)?;
     }
     Ok(())
 }
@@ -2473,60 +2404,42 @@ pub(crate) async fn run_review_quality_diagnostic_snapshot_builder(
     state: &AppState,
     snapshot_id: Uuid,
     request_roots: &[crate::graph_types::RequestRootProcess],
+    lease: BuildSnapshotWorkerLease,
 ) -> anyhow::Result<SnapshotBuilderExecution> {
     // Dedicated Review Admin diagnostic scope: in-review `20` plus public `100` only. This is the
     // one intentional numeric exception and it stays inside this job family; the reserved
     // publication segment and the published Result state remain outside it.
     let process_states = crate::review_quality_diagnostic_process_states_arg();
-    let lock_guard = acquire_build_snapshot_lock(
-        &state.pool,
-        state.build_snapshot_max_concurrency,
-        state.build_snapshot_lock_poll_interval,
+    let (executed, _) = run_snapshot_builder_with_slot(
+        state,
+        &lease,
+        0.40,
+        "evaluating_matrix_quality",
+        0.70,
+        run_snapshot_builder_job(
+            snapshot_id,
+            Some(process_states.as_str()),
+            None,
+            Some(request_roots),
+            Some("split_by_process_volume"),
+            Some("lenient"),
+            Some("lenient"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_ARTIFACT_PURPOSE),
+            Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_TTL_SECONDS),
+            Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_TTL_SECONDS),
+            None,
+            None,
+            None,
+            true,
+        ),
     )
     .await?;
-    let executed_result = run_snapshot_builder_job(
-        snapshot_id,
-        Some(process_states.as_str()),
-        None,
-        Some(request_roots),
-        Some("split_by_process_volume"),
-        Some("lenient"),
-        Some("lenient"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_ARTIFACT_PURPOSE),
-        Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_TTL_SECONDS),
-        Some(REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_TTL_SECONDS),
-        None,
-        None,
-        None,
-        true,
-    )
-    .await;
-    let release_result = lock_guard.release().await;
-
-    match executed_result {
-        Ok(executed) => {
-            release_result.map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to release build_snapshot lock after review quality diagnostic: {error}"
-                )
-            })?;
-            Ok(executed)
-        }
-        Err(error) => {
-            if let Err(release_error) = release_result {
-                warn!(
-                    error = %release_error,
-                    "failed to release build_snapshot lock after review quality diagnostic failure"
-                );
-            }
-            Err(error)
-        }
-    }
+    Ok(executed)
 }
 
 pub(crate) async fn run_scope_closure_snapshot_builder(
@@ -2534,58 +2447,47 @@ pub(crate) async fn run_scope_closure_snapshot_builder(
     requested_snapshot_id: Uuid,
     request_roots: &[RequestRootProcess],
     scope_closure: &ScopeClosureSnapshotBuilderArgs,
+    lease: BuildSnapshotWorkerLease,
 ) -> anyhow::Result<SnapshotBuilderExecution> {
     // Certificate-grade closure is a public numerical computation: exactly state 100, independent
     // of whatever the offline builder default happens to be.
     let process_states = crate::numerical_process_states_arg();
-    let lock_guard = acquire_build_snapshot_lock(
-        &state.pool,
-        state.build_snapshot_max_concurrency,
-        state.build_snapshot_lock_poll_interval,
+    let (heartbeat_progress, release_phase, release_progress) = match scope_closure.mode {
+        ScopeClosureSnapshotBuilderMode::Discovery => {
+            (0.74, "discover_signed_flow_providers", 0.78)
+        }
+        ScopeClosureSnapshotBuilderMode::Build => (0.81, "prepare_closure_artifacts", 0.82),
+    };
+    let (executed, _) = run_snapshot_builder_with_slot(
+        state,
+        &lease,
+        heartbeat_progress,
+        release_phase,
+        release_progress,
+        run_snapshot_builder_job(
+            requested_snapshot_id,
+            Some(process_states.as_str()),
+            None,
+            Some(request_roots),
+            Some("split_by_process_volume"),
+            Some("strict"),
+            Some("strict"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("scope_closure_preflight"),
+            None,
+            None,
+            None,
+            None,
+            Some(scope_closure),
+            false,
+        ),
     )
     .await?;
-    let executed_result = run_snapshot_builder_job(
-        requested_snapshot_id,
-        Some(process_states.as_str()),
-        None,
-        Some(request_roots),
-        Some("split_by_process_volume"),
-        Some("strict"),
-        Some("strict"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("scope_closure_preflight"),
-        None,
-        None,
-        None,
-        None,
-        Some(scope_closure),
-        false,
-    )
-    .await;
-    let release_result = lock_guard.release().await;
-    match executed_result {
-        Ok(executed) => {
-            release_result.map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to release build_snapshot lock after scope closure build: {error}"
-                )
-            })?;
-            Ok(executed)
-        }
-        Err(error) => {
-            if let Err(release_error) = release_result {
-                warn!(
-                    error = %release_error,
-                    "failed to release build_snapshot lock after scope closure failure"
-                );
-            }
-            Err(error)
-        }
-    }
+    Ok(executed)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2715,9 +2617,17 @@ pub(crate) async fn handle_lcia_result_package_build_worker_job(
             }),
         )
     } else {
-        let (executed, build_snapshot_lock) =
-            run_lcia_result_package_snapshot_builder(state, *build_id, request_roots.as_slice())
-                .await?;
+        let (executed, build_snapshot_lock) = run_lcia_result_package_snapshot_builder(
+            state,
+            *build_id,
+            request_roots.as_slice(),
+            BuildSnapshotWorkerLease {
+                worker_job_id: build_worker_job_id,
+                lease_token: worker_lease_token,
+                lease_seconds,
+            },
+        )
+        .await?;
         (
             executed.resolved_snapshot_id,
             serde_json::json!({
@@ -3381,59 +3291,39 @@ async fn run_lcia_result_package_snapshot_builder(
     state: &AppState,
     requested_snapshot_id: Uuid,
     request_roots: &[RequestRootProcess],
+    lease: BuildSnapshotWorkerLease,
 ) -> anyhow::Result<(SnapshotBuilderExecution, Value)> {
     // Data-product package builds are public numerical computations: exactly state 100.
     let process_states = crate::numerical_process_states_arg();
-    let lock_guard = acquire_build_snapshot_lock(
-        &state.pool,
-        state.build_snapshot_max_concurrency,
-        state.build_snapshot_lock_poll_interval,
+    run_snapshot_builder_with_slot(
+        state,
+        &lease,
+        0.20,
+        "lcia_result_package_build",
+        0.50,
+        run_snapshot_builder_job(
+            requested_snapshot_id,
+            Some(process_states.as_str()),
+            None,
+            Some(request_roots),
+            Some("split_by_process_volume"),
+            Some("lenient"),
+            Some("lenient"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("lcia_result_package"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
     )
-    .await?;
-    let build_snapshot_lock = lock_guard.diagnostics();
-    let executed_result = run_snapshot_builder_job(
-        requested_snapshot_id,
-        Some(process_states.as_str()),
-        None,
-        Some(request_roots),
-        Some("split_by_process_volume"),
-        Some("lenient"),
-        Some("lenient"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("lcia_result_package"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await;
-    let release_result = lock_guard.release().await;
-
-    match executed_result {
-        Ok(executed) => {
-            if let Err(err) = release_result {
-                return Err(anyhow::anyhow!(
-                    "failed to release build_snapshot advisory lock: {err}"
-                ));
-            }
-            Ok((executed, build_snapshot_lock))
-        }
-        Err(err) => {
-            if let Err(release_err) = release_result {
-                warn!(
-                    error = %release_err,
-                    "failed to release build_snapshot advisory lock after lcia result package snapshot failure"
-                );
-            }
-            Err(err)
-        }
-    }
+    .await
 }
 
 async fn persist_lcia_result_package_all_unit_artifacts(
@@ -4382,6 +4272,7 @@ async fn execute_optional_lcia_result_package_worker_job_ref_update(
 async fn run_snapshot_builder_job_with_worker_heartbeat<F>(
     pool: &PgPool,
     lease: &BuildSnapshotWorkerLease,
+    heartbeat_progress: f64,
     build_snapshot_lock: Value,
     build_future: F,
 ) -> anyhow::Result<SnapshotBuilderExecution>
@@ -4401,7 +4292,7 @@ where
                     lease.worker_job_id,
                     lease.lease_token,
                     "build_snapshot",
-                    0.20,
+                    heartbeat_progress,
                     Some(serde_json::json!({
                         "build_snapshot_lock": build_snapshot_lock.clone(),
                         "builder": {
@@ -5603,10 +5494,22 @@ mod tests {
             &serde_json::json!({"test": "pooler's test"}),
         );
 
-        assert!(sql.contains("pg_advisory_xact_lock"));
         assert!(
-            !sql.contains("pg_try_advisory_xact_lock"),
-            "worker_jobs build_snapshot gating must not hold a transaction advisory lock for the build duration"
+            sql.contains("pg_try_advisory_xact_lock("),
+            "slot acquisition must use non-blocking pg_try_advisory_xact_lock inside the single-statement CTE"
+        );
+        assert!(
+            !sql.contains("pg_advisory_xact_lock("),
+            "slot acquisition must never block on pg_advisory_xact_lock"
+        );
+        assert!(sql.contains("WHERE _lock.acquired"));
+        assert!(
+            !sql.contains("job_kind = 'lca.build_snapshot'"),
+            "active build slot count must cover all snapshot_builder job kinds, not only lca.build_snapshot"
+        );
+        assert!(
+            !sql.contains("worker_queue = 'solver'"),
+            "active build slot count must cover review_quality and solver queues alike"
         );
         assert!(sql.contains("lease_token is not distinct from"));
         assert!(sql.contains(lease.lease_token.to_string().as_str()));
@@ -5615,6 +5518,268 @@ mod tests {
         assert!(sql.contains("pooler''s test"));
         assert!(sql.contains("lease_expires_at >= NOW()"));
         assert!(sql.contains("phase = 'build_snapshot'"));
+    }
+
+    #[tokio::test]
+    async fn ensure_prepared_rebuilds_after_invalidation_and_failed_prepare() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use solver_core::{
+            FactorizationState, ModelSparseData, NumericOptions, SolveOptions, SolverService,
+        };
+
+        use super::ensure_prepared_with;
+
+        let snapshot_id = Uuid::new_v4();
+        let valid_data = || ModelSparseData {
+            model_version: snapshot_id,
+            process_count: 1,
+            flow_count: 1,
+            impact_count: 1,
+            technosphere_entries: vec![],
+            biosphere_entries: vec![solver_core::SparseTriplet {
+                row: 0,
+                col: 0,
+                value: 1.0,
+            }],
+            characterization_factors: vec![solver_core::SparseTriplet {
+                row: 0,
+                col: 0,
+                value: 1.0,
+            }],
+        };
+
+        let solver = SolverService::new();
+        let fetches = AtomicUsize::new(0);
+
+        // Initial cold prepare.
+        ensure_prepared_with(&solver, snapshot_id, 0.0, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let data = valid_data();
+            async move { Ok(data) }
+        })
+        .await
+        .expect("initial prepare");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Already Ready -> skips redundant fetch/prepare.
+        ensure_prepared_with(&solver, snapshot_id, 0.0, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let data = valid_data();
+            async move { Ok(data) }
+        })
+        .await
+        .expect("ready hit");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // After invalidation (State::Stale), ensure_prepared must rebuild instead of sticking on NotPrepared.
+        assert_eq!(solver.invalidate(snapshot_id), 1);
+        assert_eq!(
+            solver.factorization_status(snapshot_id, NumericOptions { print_level: 0.0 }),
+            Some(FactorizationState::Stale)
+        );
+        ensure_prepared_with(&solver, snapshot_id, 0.0, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let data = valid_data();
+            async move { Ok(data) }
+        })
+        .await
+        .expect("rebuild after Stale");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        solver
+            .solve_one(
+                snapshot_id,
+                NumericOptions { print_level: 0.0 },
+                &[1.0],
+                SolveOptions::default(),
+            )
+            .expect("solve must succeed after rebuild from Stale");
+
+        // After a failed prepare (State::Failed), ensure_prepared must retry and recover.
+        let invalid_data = ModelSparseData {
+            model_version: snapshot_id,
+            process_count: 0,
+            flow_count: 1,
+            impact_count: 1,
+            technosphere_entries: vec![],
+            biosphere_entries: vec![],
+            characterization_factors: vec![],
+        };
+        assert!(
+            solver
+                .prepare(&invalid_data, NumericOptions { print_level: 0.0 })
+                .is_err()
+        );
+        assert_eq!(
+            solver.factorization_status(snapshot_id, NumericOptions { print_level: 0.0 }),
+            Some(FactorizationState::Failed)
+        );
+        ensure_prepared_with(&solver, snapshot_id, 0.0, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let data = valid_data();
+            async move { Ok(data) }
+        })
+        .await
+        .expect("rebuild after Failed");
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        solver
+            .solve_one(
+                snapshot_id,
+                NumericOptions { print_level: 0.0 },
+                &[1.0],
+                SolveOptions::default(),
+            )
+            .expect("solve must succeed after rebuild from Failed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a PostgreSQL instance with private.worker_jobs"]
+    #[allow(clippy::too_many_lines)]
+    async fn build_snapshot_slot_sql_enforces_cross_job_concurrency_in_postgres() {
+        use crate::pgbouncer_sqlx::{self as sqlx, Row};
+
+        use super::BUILD_SNAPSHOT_ADVISORY_LOCK_BASE;
+
+        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&database_url)
+            .await
+            .expect("connect postgres");
+
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS private")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS private.worker_jobs (
+                id uuid PRIMARY KEY, worker_runtime text NOT NULL, worker_queue text NOT NULL,
+                job_kind text NOT NULL, status text NOT NULL, phase text, progress numeric,
+                diagnostics jsonb, lease_token uuid, heartbeat_at timestamptz,
+                lease_expires_at timestamptz, updated_at timestamptz
+            )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create worker_jobs table");
+
+        let (review_job, review_lease) = (Uuid::new_v4(), Uuid::new_v4());
+        let (build_job, build_lease) = (Uuid::new_v4(), Uuid::new_v4());
+
+        for (id, queue, kind, token) in [
+            (
+                review_job,
+                "review_quality",
+                "review.quality_diagnostic",
+                review_lease,
+            ),
+            (build_job, "solver", "lca.build_snapshot", build_lease),
+        ] {
+            sqlx::query(
+                "INSERT INTO private.worker_jobs (
+                    id, worker_runtime, worker_queue, job_kind, status, phase, progress,
+                    diagnostics, lease_token, heartbeat_at, lease_expires_at, updated_at
+                ) VALUES (
+                    $1, 'calculator', $2, $3, 'running', 'waiting_for_build_snapshot_lock', 0.05,
+                    '{}'::jsonb, $4, NOW(), NOW() + interval '5 minutes', NOW()
+                )",
+            )
+            .bind(id)
+            .bind(queue)
+            .bind(kind)
+            .bind(token)
+            .execute(&pool)
+            .await
+            .expect("insert worker_job");
+        }
+
+        let review_sql = acquire_build_snapshot_worker_jobs_slot_sql(
+            &BuildSnapshotWorkerLease {
+                worker_job_id: review_job,
+                lease_token: review_lease,
+                lease_seconds: 300,
+            },
+            1,
+            &json!({"slot": "review"}),
+        );
+        let review_rows = sqlx::raw_query(&review_sql)
+            .fetch_all(&pool)
+            .await
+            .expect("review acquire");
+        assert_eq!(review_rows.len(), 1);
+        assert_eq!(
+            review_rows[0]
+                .try_get::<i32, _>("active_build_count")
+                .unwrap(),
+            0
+        );
+
+        let build_sql = acquire_build_snapshot_worker_jobs_slot_sql(
+            &BuildSnapshotWorkerLease {
+                worker_job_id: build_job,
+                lease_token: build_lease,
+                lease_seconds: 300,
+            },
+            1,
+            &json!({"slot": "build"}),
+        );
+        assert!(
+            sqlx::raw_query(&build_sql)
+                .fetch_all(&pool)
+                .await
+                .expect("blocked acquire")
+                .is_empty(),
+            "lca.build_snapshot must respect an active review.quality_diagnostic build_snapshot slot"
+        );
+
+        sqlx::query(
+            "UPDATE private.worker_jobs SET phase = 'evaluating_matrix_quality' WHERE id = $1",
+        )
+        .bind(review_job)
+        .execute(&pool)
+        .await
+        .expect("release review phase");
+
+        let mut advisory_conn = pool.acquire().await.expect("acquire advisory_conn");
+        assert!(
+            sqlx::query_scalar::<bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(BUILD_SNAPSHOT_ADVISORY_LOCK_BASE)
+                .fetch_one(&mut *advisory_conn)
+                .await
+                .expect("hold advisory lock")
+        );
+        assert!(
+            sqlx::raw_query(&build_sql)
+                .fetch_all(&pool)
+                .await
+                .expect("nonblocking contended acquire")
+                .is_empty(),
+            "contended pg_try_advisory_xact_lock must return 0 rows instead of acquiring without lock"
+        );
+        let _ = sqlx::query_scalar::<bool>("SELECT pg_advisory_unlock($1)")
+            .bind(BUILD_SNAPSHOT_ADVISORY_LOCK_BASE)
+            .fetch_one(&mut *advisory_conn)
+            .await
+            .expect("unlock advisory lock");
+        drop(advisory_conn);
+
+        let acquired_rows = sqlx::raw_query(&build_sql)
+            .fetch_all(&pool)
+            .await
+            .expect("build acquire");
+        assert_eq!(acquired_rows.len(), 1);
+        assert_eq!(
+            acquired_rows[0]
+                .try_get::<i32, _>("active_build_count")
+                .unwrap(),
+            0
+        );
+
+        sqlx::query("DELETE FROM private.worker_jobs WHERE id = ANY($1::uuid[])")
+            .bind(vec![review_job, build_job])
+            .execute(&pool)
+            .await
+            .expect("cleanup worker_jobs");
     }
 
     #[test]
@@ -5924,6 +6089,7 @@ mod tests {
         let result = run_snapshot_builder_job_with_worker_heartbeat(
             &pool,
             &lease,
+            0.20,
             json!({"slot": 0}),
             builder,
         )

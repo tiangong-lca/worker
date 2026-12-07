@@ -147,21 +147,8 @@ async fn fetch_snapshot_coverage(pool: &sqlx::PgPool, snapshot_id: Uuid) -> Opti
     .flatten()
 }
 
-/// Detects processes with identical exchange structures within a snapshot's scope.
-///
-/// Returns groups of processes whose `(flow_id, direction, amount)` tuples are identical,
-/// which produce linearly dependent columns in the technosphere matrix.
-async fn detect_duplicate_exchange_processes(
-    pool: &sqlx::PgPool,
-    process_ids: &[Uuid],
-    process_versions: &[String],
-) -> Option<Value> {
-    if process_ids.is_empty() || process_ids.len() != process_versions.len() {
-        return None;
-    }
-    let result = sqlx::query_scalar::<Value>(
-        r"
-        scope_procs AS (
+const DETECT_DUPLICATE_EXCHANGE_PROCESSES_SQL: &str = r"
+        WITH scope_procs AS (
             SELECT p.id, p.version, p.json
             FROM unnest($1::uuid[], $2::text[]) AS scope(id, version)
             INNER JOIN public.processes p
@@ -208,35 +195,10 @@ async fn detect_duplicate_exchange_processes(
             'processes', processes
         ) ORDER BY cnt DESC), '[]'::jsonb)
         FROM dup_groups
-        ",
-    )
-    .bind(process_ids)
-    .bind(process_versions)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+        ";
 
-    // Only return non-empty arrays.
-    result.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-}
-
-/// Detects service-loop processes within a snapshot's scope.
-///
-/// A service-loop is when the same `flow_id` appears as both Input and Output
-/// in the same process with identical amounts — the process "provides to itself".
-/// This creates numerical instability (negative activities) in the solver.
-async fn detect_service_loop_processes(
-    pool: &sqlx::PgPool,
-    process_ids: &[Uuid],
-    process_versions: &[String],
-) -> Option<Value> {
-    if process_ids.is_empty() || process_ids.len() != process_versions.len() {
-        return None;
-    }
-    let result = sqlx::query_scalar::<Value>(
-        r"
-        scope_procs AS (
+const DETECT_SERVICE_LOOP_PROCESSES_SQL: &str = r"
+        WITH scope_procs AS (
             SELECT p.id, p.version, p.json
             FROM unnest($1::uuid[], $2::text[]) AS scope(id, version)
             INNER JOIN public.processes p
@@ -284,16 +246,86 @@ async fn detect_service_loop_processes(
          AND o.direction = 'Output'
         WHERE i.amount_text <> ''
           AND i.amount_text = o.amount_text
-        ",
-    )
-    .bind(process_ids)
-    .bind(process_versions)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+        ";
 
-    result.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+async fn detect_duplicate_exchange_processes_query(
+    pool: &sqlx::PgPool,
+    process_ids: &[Uuid],
+    process_versions: &[String],
+) -> Result<Option<Value>, sqlx::Error> {
+    if process_ids.is_empty() || process_ids.len() != process_versions.len() {
+        return Ok(None);
+    }
+    let result = sqlx::query_scalar::<Value>(DETECT_DUPLICATE_EXCHANGE_PROCESSES_SQL)
+        .bind(process_ids)
+        .bind(process_versions)
+        .fetch_optional(pool)
+        .await?;
+
+    // Only return non-empty arrays.
+    Ok(result.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())))
+}
+
+/// Detects processes with identical exchange structures within a snapshot's scope.
+///
+/// Returns groups of processes whose `(flow_id, direction, amount)` tuples are identical,
+/// which produce linearly dependent columns in the technosphere matrix.
+async fn detect_duplicate_exchange_processes(
+    pool: &sqlx::PgPool,
+    process_ids: &[Uuid],
+    process_versions: &[String],
+) -> Option<Value> {
+    match detect_duplicate_exchange_processes_query(pool, process_ids, process_versions).await {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(
+                error = %error,
+                process_count = process_ids.len(),
+                "duplicate exchange process diagnostic query failed"
+            );
+            None
+        }
+    }
+}
+
+async fn detect_service_loop_processes_query(
+    pool: &sqlx::PgPool,
+    process_ids: &[Uuid],
+    process_versions: &[String],
+) -> Result<Option<Value>, sqlx::Error> {
+    if process_ids.is_empty() || process_ids.len() != process_versions.len() {
+        return Ok(None);
+    }
+    let result = sqlx::query_scalar::<Value>(DETECT_SERVICE_LOOP_PROCESSES_SQL)
+        .bind(process_ids)
+        .bind(process_versions)
+        .fetch_optional(pool)
+        .await?;
+
+    Ok(result.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())))
+}
+
+/// Detects service-loop processes within a snapshot's scope.
+///
+/// A service-loop is when the same `flow_id` appears as both Input and Output
+/// in the same process with identical amounts — the process "provides to itself".
+/// This creates numerical instability (negative activities) in the solver.
+async fn detect_service_loop_processes(
+    pool: &sqlx::PgPool,
+    process_ids: &[Uuid],
+    process_versions: &[String],
+) -> Option<Value> {
+    match detect_service_loop_processes_query(pool, process_ids, process_versions).await {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(
+                error = %error,
+                process_count = process_ids.len(),
+                "service loop process diagnostic query failed"
+            );
+            None
+        }
+    }
 }
 
 /// Builds enriched diagnostics JSON when a job fails with a factorization error.
@@ -2145,7 +2177,7 @@ fn payload_type_name(payload: &JobPayload) -> &'static str {
 
 fn solver_worker_phase(payload: &JobPayload) -> &'static str {
     match payload {
-        JobPayload::BuildSnapshot { .. } => "build_snapshot",
+        JobPayload::BuildSnapshot { .. } => "waiting_for_build_snapshot_lock",
         JobPayload::LciaResultPackageBuild { .. } => "lcia_result_package_build",
         JobPayload::ScopeClosureCheck { .. } => "load_scope",
         JobPayload::AnalyzeContributionPath { .. } => "analyze_contribution_path",
@@ -3413,5 +3445,210 @@ mod tests {
 
         assert_eq!(payload_type_name(&payload), "prepare_factorization");
         assert!(matches!(payload, JobPayload::PrepareFactorization { .. }));
+    }
+
+    #[test]
+    fn build_snapshot_initial_phase_waits_for_slot_acquisition() {
+        let payload = JobPayload::BuildSnapshot {
+            job_id: Uuid::new_v4(),
+            snapshot_id: Uuid::new_v4(),
+            scope: None,
+            all_states: None,
+            process_states: None,
+            include_user_id: None,
+            include_user_state_codes: None,
+            include_user_unassigned_only: None,
+            include_user_review_free_only: None,
+            data_scope: None,
+            scope_manifest: None,
+            scope_manifest_sha256: None,
+            lcia_method_factor_source: None,
+            lcia_factor_coverage_contract: None,
+            request_roots: None,
+            provider_rule: None,
+            reference_normalization_mode: None,
+            allocation_fraction_mode: None,
+            process_limit: None,
+            self_loop_cutoff: None,
+            singular_eps: None,
+            method_id: None,
+            method_version: None,
+            no_lcia: None,
+        };
+        assert_eq!(
+            super::solver_worker_phase(&payload),
+            "waiting_for_build_snapshot_lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn singular_diagnostic_sql_starts_with_cte_and_propagates_query_errors() {
+        assert!(
+            super::DETECT_DUPLICATE_EXCHANGE_PROCESSES_SQL
+                .trim_start()
+                .starts_with("WITH scope_procs AS ("),
+            "duplicate exchange diagnostic SQL must start with WITH"
+        );
+        assert!(
+            super::DETECT_SERVICE_LOOP_PROCESSES_SQL
+                .trim_start()
+                .starts_with("WITH scope_procs AS ("),
+            "service loop diagnostic SQL must start with WITH"
+        );
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgresql://worker:password@127.0.0.1:1/test")
+            .expect("lazy pool");
+        let ids = [Uuid::new_v4()];
+        let versions = ["01.00.000".to_owned()];
+
+        assert!(
+            super::detect_duplicate_exchange_processes_query(&pool, &ids, &versions)
+                .await
+                .is_err(),
+            "query helper must surface database errors instead of swallowing them"
+        );
+        assert!(
+            super::detect_service_loop_processes_query(&pool, &ids, &versions)
+                .await
+                .is_err(),
+            "query helper must surface database errors instead of swallowing them"
+        );
+        // Best-effort diagnostic wrappers log a warning and degrade to None without panicking.
+        assert!(
+            super::detect_duplicate_exchange_processes(&pool, &ids, &versions)
+                .await
+                .is_none()
+        );
+        assert!(
+            super::detect_service_loop_processes(&pool, &ids, &versions)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a PostgreSQL instance"]
+    #[allow(clippy::too_many_lines)]
+    async fn singular_diagnostic_queries_detect_duplicates_and_service_loops_in_postgres() {
+        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .expect("connect postgres");
+
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS public.processes (
+                id uuid NOT NULL,
+                version character(9) NOT NULL,
+                json jsonb NOT NULL,
+                PRIMARY KEY (id, version)
+            )
+            ",
+        )
+        .execute(&pool)
+        .await
+        .expect("create public.processes");
+
+        let dup_a = Uuid::new_v4();
+        let dup_b = Uuid::new_v4();
+        let loop_p = Uuid::new_v4();
+        let flow_dup = Uuid::new_v4();
+        let flow_loop = Uuid::new_v4();
+        let version = "01.00.000";
+
+        let dup_doc = |name: &str| {
+            json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "dataSetInformation": {
+                            "name": { "baseName": name }
+                        }
+                    },
+                    "exchanges": {
+                        "exchange": [
+                            {
+                                "exchangeDirection": "Output",
+                                "meanAmount": "1.0",
+                                "referenceToFlowDataSet": { "@refObjectId": flow_dup }
+                            }
+                        ]
+                    }
+                }
+            })
+        };
+        let loop_doc = json!({
+            "processDataSet": {
+                "processInformation": {
+                    "dataSetInformation": {
+                        "name": { "baseName": "Self Loop Process" }
+                    }
+                },
+                "exchanges": {
+                    "exchange": [
+                        {
+                            "exchangeDirection": "Input",
+                            "resultingAmount": "2.5",
+                            "referenceToFlowDataSet": {
+                                "@refObjectId": flow_loop,
+                                "common:shortDescription": { "#text": "Loop Flow" }
+                            }
+                        },
+                        {
+                            "exchangeDirection": "Output",
+                            "resultingAmount": "2.5",
+                            "referenceToFlowDataSet": {
+                                "@refObjectId": flow_loop,
+                                "common:shortDescription": { "#text": "Loop Flow" }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        for (id, doc) in [
+            (dup_a, dup_doc("Dup A")),
+            (dup_b, dup_doc("Dup B")),
+            (loop_p, loop_doc),
+        ] {
+            sqlx::query("INSERT INTO public.processes (id, version, json) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(version)
+                .bind(doc)
+                .execute(&pool)
+                .await
+                .expect("insert process");
+        }
+
+        let ids = [dup_a, dup_b, loop_p];
+        let versions = vec![version.to_owned(), version.to_owned(), version.to_owned()];
+
+        let duplicates = super::detect_duplicate_exchange_processes_query(&pool, &ids, &versions)
+            .await
+            .expect("duplicate query must succeed")
+            .expect("duplicate group must be detected");
+        let dup_groups = duplicates.as_array().expect("duplicate groups array");
+        assert_eq!(dup_groups.len(), 1);
+        assert_eq!(dup_groups[0]["count"], 2);
+
+        let loops = super::detect_service_loop_processes_query(&pool, &ids, &versions)
+            .await
+            .expect("service loop query must succeed")
+            .expect("service loop must be detected");
+        let loop_items = loops.as_array().expect("service loop array");
+        assert_eq!(loop_items.len(), 1);
+        assert_eq!(loop_items[0]["process_id"], loop_p.to_string());
+        assert_eq!(loop_items[0]["flow_id"], flow_loop.to_string());
+        assert_eq!(loop_items[0]["amount"], "2.5");
+
+        sqlx::query("DELETE FROM public.processes WHERE id = ANY($1::uuid[])")
+            .bind(ids.as_slice())
+            .execute(&pool)
+            .await
+            .expect("cleanup processes");
     }
 }
