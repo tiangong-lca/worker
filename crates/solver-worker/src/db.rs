@@ -9,11 +9,11 @@ use std::{
 
 use crate::pgbouncer_sqlx::{self as sqlx, PgPool, Row};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use solver_core::{
-    FactorizationState, ModelSparseData, NumericOptions, PrepareResult, SolveBatchResult,
-    SolveComputationTiming, SolveOptions, SolveResult, SolverService,
+    FactorizationState, ModelSparseData, NumericOptions, SolveBatchResult, SolveComputationTiming,
+    SolveOptions, SolveResult, SolverService,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -66,21 +66,12 @@ use crate::{
     types::{JobPayload, SolveOptionsPayload},
 };
 
-/// Queue message from pgmq.read.
-#[derive(Debug, Clone)]
-pub struct QueueMessage {
-    /// pgmq message id.
-    pub msg_id: i64,
-    /// Raw payload.
-    pub payload: Value,
-}
-
 /// App state shared by worker and HTTP server.
 #[derive(Debug)]
 pub struct AppState {
     /// Main DB pool for compute, package, snapshot, and result persistence queries.
     pub pool: PgPool,
-    /// Control-plane DB pool for worker-job RPCs and pgmq read/archive operations.
+    /// Control-plane DB pool for worker-job RPCs.
     pub queue_pool: PgPool,
     /// Core solver service.
     pub solver: SolverService,
@@ -138,17 +129,6 @@ FROM updated
 const REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_ARTIFACT_PURPOSE: &str =
     crate::REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_ARTIFACT_PURPOSE;
 const REVIEW_QUALITY_DIAGNOSTIC_SNAPSHOT_TTL_SECONDS: i64 = 24 * 60 * 60;
-
-fn pgmq_queue_name_literal(queue_name: &str) -> anyhow::Result<String> {
-    if queue_name
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        Ok(format!("'{queue_name}'"))
-    } else {
-        Err(anyhow::anyhow!("invalid pgmq queue name: {queue_name}"))
-    }
-}
 
 struct BuildSnapshotLockGuard {
     key: i64,
@@ -487,62 +467,6 @@ where
     }
 }
 
-/// Reads one message from pgmq queue.
-#[instrument(skip(pool))]
-pub async fn read_one_queue_message(
-    pool: &PgPool,
-    queue_name: &str,
-    vt_seconds: i32,
-) -> anyhow::Result<Option<QueueMessage>> {
-    let queue_name = pgmq_queue_name_literal(queue_name)?;
-    let rows = sqlx::raw_sql(&format!(
-        r"
-        SELECT msg_id, message
-        FROM pgmq.read({queue_name}, {vt_seconds}, 1)
-        LIMIT 1
-        "
-    ))
-    .fetch_all(pool)
-    .await?;
-
-    rows.into_iter()
-        .next()
-        .map(|r| {
-            Ok(QueueMessage {
-                msg_id: r.try_get::<i64, _>("msg_id")?,
-                payload: r.try_get::<Value, _>("message")?,
-            })
-        })
-        .transpose()
-}
-
-/// Archives processed message.
-#[instrument(skip(pool))]
-pub async fn archive_queue_message(
-    pool: &PgPool,
-    queue_name: &str,
-    msg_id: i64,
-) -> anyhow::Result<()> {
-    let queue_name = pgmq_queue_name_literal(queue_name)?;
-    let _ = sqlx::raw_sql(&format!("SELECT pgmq.archive({queue_name}, {msg_id})"))
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// Updates `lca_jobs` status and diagnostics for the explicit legacy backend.
-#[instrument(skip(_pool, _diagnostics))]
-pub async fn update_legacy_lca_job_status(
-    _pool: &PgPool,
-    job_id: Uuid,
-    status: &str,
-    _diagnostics: Value,
-) -> anyhow::Result<f64> {
-    Err(anyhow::anyhow!(
-        "legacy lca_jobs lifecycle is retired by database schema cutover; job {job_id} cannot transition to {status}; use the worker-jobs backend"
-    ))
-}
-
 #[derive(Debug, Default)]
 struct ResultInsert {
     diagnostics: Value,
@@ -718,33 +642,6 @@ pub async fn latest_result_id_for_job(pool: &PgPool, job_id: Uuid) -> anyhow::Re
     row.map(|r| r.try_get::<Uuid, _>("id"))
         .transpose()
         .map_err(Into::into)
-}
-
-fn merge_job_status_update_timing(
-    mut diagnostics: Value,
-    status: &str,
-    db_write_sec: f64,
-) -> Value {
-    let Value::Object(ref mut root) = diagnostics else {
-        return diagnostics;
-    };
-
-    let timing_value = root
-        .entry("job_status_update_timing_sec".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !timing_value.is_object() {
-        *timing_value = Value::Object(Map::new());
-    }
-
-    let Some(timing) = timing_value.as_object_mut() else {
-        return diagnostics;
-    };
-
-    timing.insert(format!("{status}_db_write_sec"), Value::from(db_write_sec));
-    timing.insert("last_status".to_owned(), Value::String(status.to_owned()));
-    timing.insert("last_db_write_sec".to_owned(), Value::from(db_write_sec));
-
-    diagnostics
 }
 
 #[derive(Debug, Clone)]
@@ -1089,18 +986,6 @@ fn is_undefined_table(err: &sqlx::Error) -> bool {
     }
 }
 
-/// Executes one queue payload end-to-end.
-#[instrument(skip(state))]
-pub async fn handle_job_payload(state: &AppState, payload: JobPayload) -> anyhow::Result<()> {
-    Box::pin(handle_job_payload_with_worker_lease(
-        state,
-        payload,
-        None,
-        JobLifecycleBackend::LegacyLcaJobs,
-    ))
-    .await
-}
-
 pub(crate) async fn handle_worker_jobs_job_payload(
     state: &AppState,
     payload: JobPayload,
@@ -1111,84 +996,34 @@ pub(crate) async fn handle_worker_jobs_job_payload(
     Box::pin(handle_job_payload_with_worker_lease(
         state,
         payload,
-        Some(BuildSnapshotWorkerLease {
+        BuildSnapshotWorkerLease {
             worker_job_id,
             lease_token,
             lease_seconds,
-        }),
-        JobLifecycleBackend::WorkerJobs,
+        },
     ))
     .await
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JobLifecycleBackend {
-    LegacyLcaJobs,
-    WorkerJobs,
-}
-
-impl JobLifecycleBackend {
-    fn writes_legacy_lca_jobs(self) -> bool {
-        matches!(self, Self::LegacyLcaJobs)
-    }
-}
-
-async fn update_job_status_for_backend(
-    pool: &PgPool,
-    backend: JobLifecycleBackend,
-    job_id: Uuid,
-    status: &str,
-    diagnostics: Value,
-) -> anyhow::Result<f64> {
-    if !backend.writes_legacy_lca_jobs() {
-        return Ok(0.0);
-    }
-    update_legacy_lca_job_status(pool, job_id, status, diagnostics).await
 }
 
 #[allow(clippy::too_many_lines)]
 async fn handle_job_payload_with_worker_lease(
     state: &AppState,
     payload: JobPayload,
-    build_snapshot_worker_lease: Option<BuildSnapshotWorkerLease>,
-    lifecycle_backend: JobLifecycleBackend,
+    lease: BuildSnapshotWorkerLease,
 ) -> anyhow::Result<()> {
     match payload {
         JobPayload::PrepareFactorization {
-            job_id,
+            job_id: _,
             snapshot_id,
             print_level,
         } => {
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({"phase": "prepare"}),
-            )
-            .await?;
-
             let data = fetch_snapshot_sparse_data(state, snapshot_id).await?;
-            let prepared = state.solver.prepare(
+            let _ = state.solver.prepare(
                 &data,
                 NumericOptions {
                     print_level: print_level.unwrap_or(0.0),
                 },
             )?;
-
-            let ready_diag = merge_job_status_update_timing(
-                serde_json::to_value(prepared)?,
-                "running",
-                running_db_write_sec,
-            );
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "ready",
-                ready_diag,
-            )
-            .await?;
         }
         JobPayload::SolveOne {
             job_id,
@@ -1198,15 +1033,6 @@ async fn handle_job_payload_with_worker_lease(
             print_level,
             calculation_evidence_binding,
         } => {
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({"phase": "solve_one"}),
-            )
-            .await?;
-
             if let Err(err) = mark_result_cache_running(&state.pool, job_id).await {
                 warn!(
                     error = %err,
@@ -1231,30 +1057,13 @@ async fn handle_job_payload_with_worker_lease(
             )?;
             let solved = timed.result;
 
-            let result_diag = persist_solve_one_result(
+            let _ = persist_solve_one_result(
                 state,
                 job_id,
                 snapshot_id,
                 &solved,
                 &timed.timing,
-                calculation_evidence.clone(),
-            )
-            .await?;
-            let completed_diag = merge_job_status_update_timing(
-                serde_json::json!({
-                    "result": "stored",
-                    "storage": result_diag,
-                    "calculation_evidence": calculation_evidence,
-                }),
-                "running",
-                running_db_write_sec,
-            );
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                completed_diag,
+                calculation_evidence,
             )
             .await?;
 
@@ -1277,15 +1086,6 @@ async fn handle_job_payload_with_worker_lease(
             print_level,
             calculation_evidence_binding,
         } => {
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({"phase": "solve_batch"}),
-            )
-            .await?;
-
             if let Err(err) = mark_result_cache_running(&state.pool, job_id).await {
                 warn!(
                     error = %err,
@@ -1309,31 +1109,14 @@ async fn handle_job_payload_with_worker_lease(
                 to_core_solve_options(solve),
             )?;
 
-            let result_diag = persist_solve_batch_result(
+            let _ = persist_solve_batch_result(
                 state,
                 job_id,
                 snapshot_id,
                 &solved,
                 "solve_batch",
-                calculation_evidence.clone(),
+                calculation_evidence,
                 None,
-            )
-            .await?;
-            let completed_diag = merge_job_status_update_timing(
-                serde_json::json!({
-                    "result": "stored",
-                    "storage": result_diag,
-                    "calculation_evidence": calculation_evidence,
-                }),
-                "running",
-                running_db_write_sec,
-            );
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                completed_diag,
             )
             .await?;
 
@@ -1356,15 +1139,6 @@ async fn handle_job_payload_with_worker_lease(
             print_level,
             calculation_evidence_binding,
         } => {
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({"phase": "solve_all_unit"}),
-            )
-            .await?;
-
             if let Err(err) = mark_result_cache_running(&state.pool, job_id).await {
                 warn!(
                     error = %err,
@@ -1401,40 +1175,12 @@ async fn handle_job_payload_with_worker_lease(
                 false,
             )
             .await?;
-            let result_diag = persist_solve_all_unit_result(
+            let _ = persist_solve_all_unit_result(
                 state,
                 job_id,
                 snapshot_id,
                 &all_unit_artifacts,
-                calculation_evidence.clone(),
-            )
-            .await?;
-            let completed_diag = merge_job_status_update_timing(
-                serde_json::json!({
-                    "result": "stored",
-                    "storage": result_diag,
-                    "solve_all_unit": {
-                        "process_count": n,
-                        "unit_batch_size": batch_size,
-                    },
-                    "calculation_bundle": all_unit_artifacts.calculation_bundle.clone(),
-                    "query_artifact": {
-                        "artifact_url": all_unit_artifacts.query_artifact_meta.url.clone(),
-                        "artifact_sha256": all_unit_artifacts.query_artifact_meta.sha256.clone(),
-                        "artifact_byte_size": all_unit_artifacts.query_artifact_meta.byte_size,
-                        "artifact_format": all_unit_artifacts.query_artifact_meta.format.clone(),
-                    },
-                    "calculation_evidence": calculation_evidence,
-                }),
-                "running",
-                running_db_write_sec,
-            );
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                completed_diag,
+                calculation_evidence,
             )
             .await?;
 
@@ -1479,15 +1225,6 @@ async fn handle_job_payload_with_worker_lease(
             print_level,
             calculation_evidence_binding,
         } => {
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({"phase": "analyze_contribution_path"}),
-            )
-            .await?;
-
             if let Err(err) = mark_result_cache_running(&state.pool, job_id).await {
                 warn!(
                     error = %err,
@@ -1556,35 +1293,12 @@ async fn handle_job_payload_with_worker_lease(
                 &timed.result,
             )?;
 
-            let result_diag = persist_contribution_path_result(
+            let _ = persist_contribution_path_result(
                 state,
                 job_id,
                 snapshot_id,
                 &analysis,
-                calculation_evidence.clone(),
-            )
-            .await?;
-            let completed_diag = merge_job_status_update_timing(
-                serde_json::json!({
-                    "result": "stored",
-                    "storage": result_diag,
-                    "contribution_path": {
-                        "process_id": process_id,
-                        "impact_id": impact_id,
-                        "amount": amount,
-                        "summary": analysis.summary,
-                    },
-                    "calculation_evidence": calculation_evidence,
-                }),
-                "running",
-                running_db_write_sec,
-            );
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                completed_diag,
+                calculation_evidence,
             )
             .await?;
 
@@ -1600,40 +1314,24 @@ async fn handle_job_payload_with_worker_lease(
             }
         }
         JobPayload::InvalidateFactorization {
-            job_id,
+            job_id: _,
             snapshot_id,
         } => {
-            let invalidated = state.solver.invalidate(snapshot_id);
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                serde_json::json!({"invalidated": invalidated}),
-            )
-            .await?;
+            let _ = state.solver.invalidate(snapshot_id);
         }
         JobPayload::RebuildFactorization {
-            job_id,
+            job_id: _,
             snapshot_id,
             print_level,
         } => {
             let _ = state.solver.invalidate(snapshot_id);
             let data = fetch_snapshot_sparse_data(state, snapshot_id).await?;
-            let prepared: PrepareResult = state.solver.prepare(
+            let _ = state.solver.prepare(
                 &data,
                 NumericOptions {
                     print_level: print_level.unwrap_or(0.0),
                 },
             )?;
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "ready",
-                serde_json::to_value(prepared)?,
-            )
-            .await?;
         }
         JobPayload::BuildSnapshot {
             job_id,
@@ -1661,29 +1359,6 @@ async fn handle_job_payload_with_worker_lease(
             method_version,
             no_lcia,
         } => {
-            let lease = build_snapshot_worker_lease.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "build_snapshot requires authenticated worker_jobs context; legacy lca_jobs lock path is retired"
-                )
-            })?;
-            let running_db_write_sec = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "running",
-                serde_json::json!({
-                    "phase": "build_snapshot",
-                    "snapshot_id": snapshot_id,
-                    "build_snapshot_lock": {
-                        "enabled": true,
-                        "strategy": "worker_jobs_phase_lease",
-                        "max_concurrency": state.build_snapshot_max_concurrency,
-                        "waiting": true,
-                    },
-                }),
-            )
-            .await?;
-
             let versioned_builder_args = data_scope
                 .as_ref()
                 .map(|data_scope| {
@@ -1746,7 +1421,6 @@ async fn handle_job_payload_with_worker_lease(
             .await?;
 
             let resolved_snapshot_id = executed.resolved_snapshot_id;
-            let build_timing_sec = executed.build_timing_sec.clone();
             let calculation_evidence = if let Some(versioned) = &versioned_builder_args {
                 let index = fetch_snapshot_index_document(state, resolved_snapshot_id).await?;
                 let evidence = index.calculation_evidence.ok_or_else(|| {
@@ -1769,12 +1443,12 @@ async fn handle_job_payload_with_worker_lease(
                 "publishing_snapshot",
                 0.90,
                 Some(serde_json::json!({
-                    "build_snapshot_lock": build_snapshot_lock.clone(),
+                    "build_snapshot_lock": build_snapshot_lock,
                     "publishing": true,
                     "build_snapshot_result": {
                         "requested_snapshot_id": snapshot_id,
                         "resolved_snapshot_id": resolved_snapshot_id,
-                        "calculation_evidence": calculation_evidence.clone(),
+                        "calculation_evidence": calculation_evidence,
                     },
                 })),
                 lease.lease_seconds.clamp(1, 86_400),
@@ -1785,14 +1459,6 @@ async fn handle_job_payload_with_worker_lease(
                     "build_snapshot worker_jobs lease heartbeat failed before publish: {err}"
                 )
             })?;
-            if resolved_snapshot_id != snapshot_id {
-                set_legacy_lca_job_snapshot_id_for_backend(
-                    &state.pool,
-                    lifecycle_backend,
-                    job_id,
-                    resolved_snapshot_id,
-                )?;
-            }
 
             let source_hash = fetch_snapshot_source_hash(&state.pool, resolved_snapshot_id).await?;
             if let Some(scope_value) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1806,31 +1472,6 @@ async fn handle_job_payload_with_worker_lease(
                 )
                 .await?;
             }
-
-            let mut completed_payload = serde_json::json!({
-                "phase": "build_snapshot",
-                "requested_snapshot_id": snapshot_id,
-                "snapshot_id": resolved_snapshot_id,
-                "builder": executed,
-                "build_snapshot_lock": build_snapshot_lock,
-                "source_hash": source_hash,
-                "calculation_evidence": calculation_evidence,
-            });
-            if let (Some(build_timing_sec), Some(payload)) =
-                (build_timing_sec, completed_payload.as_object_mut())
-            {
-                payload.insert("build_timing_sec".to_owned(), build_timing_sec);
-            }
-            let completed_diag =
-                merge_job_status_update_timing(completed_payload, "running", running_db_write_sec);
-            let _ = update_job_status_for_backend(
-                &state.pool,
-                lifecycle_backend,
-                job_id,
-                "completed",
-                completed_diag,
-            )
-            .await?;
         }
         JobPayload::LciaResultPackageBuild { .. } => {
             return Err(anyhow::anyhow!(
@@ -4995,28 +4636,6 @@ async fn fetch_snapshot_source_hash(
     }
 }
 
-fn set_legacy_lca_job_snapshot_id(
-    _pool: &PgPool,
-    job_id: Uuid,
-    snapshot_id: Uuid,
-) -> anyhow::Result<()> {
-    Err(anyhow::anyhow!(
-        "legacy lca_jobs lifecycle is retired by database schema cutover; cannot bind job {job_id} to snapshot {snapshot_id}; use the worker-jobs backend"
-    ))
-}
-
-fn set_legacy_lca_job_snapshot_id_for_backend(
-    pool: &PgPool,
-    backend: JobLifecycleBackend,
-    job_id: Uuid,
-    snapshot_id: Uuid,
-) -> anyhow::Result<()> {
-    if !backend.writes_legacy_lca_jobs() {
-        return Ok(());
-    }
-    set_legacy_lca_job_snapshot_id(pool, job_id, snapshot_id)
-}
-
 async fn upsert_active_snapshot(
     pool: &PgPool,
     scope: &str,
@@ -5316,8 +4935,8 @@ fn _assert_result_types(_a: SolveResult, _b: SolveBatchResult) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        BuildSnapshotWorkerLease, BuilderCommandCandidate, JobLifecycleBackend,
-        LciaResultPackageReadyInput, PackageSnapshotExecutionMode, PortalPackageReadyCallError,
+        BuildSnapshotWorkerLease, BuilderCommandCandidate, LciaResultPackageReadyInput,
+        PackageSnapshotExecutionMode, PortalPackageReadyCallError,
         SNAPSHOT_BUILDER_BLOCKED_EXIT_CODE, ScopeClosureSnapshotBuilderArgs,
         ScopeClosureSnapshotBuilderMode, SnapshotBuilderProcessFailure, SnapshotBuilderTerminal,
         SolveOptionsPayload, acquire_build_snapshot_worker_jobs_slot_sql,
@@ -5473,12 +5092,6 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
         panic!("subprocess {pid} remained alive");
-    }
-
-    #[test]
-    fn worker_jobs_backend_never_writes_legacy_lca_jobs() {
-        assert!(!JobLifecycleBackend::WorkerJobs.writes_legacy_lca_jobs());
-        assert!(JobLifecycleBackend::LegacyLcaJobs.writes_legacy_lca_jobs());
     }
 
     #[test]

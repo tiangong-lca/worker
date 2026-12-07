@@ -129,7 +129,7 @@ fn signatures_and_cursors_bind_exact_body_time_and_identity() {
         filter: Some("co2".to_owned()),
         offset: 5,
     };
-    let token = encode_cursor(SECRET, &cursor).unwrap();
+    let token = encode_signed_cursor(SECRET, &cursor).unwrap();
     assert_eq!(
         decode_cursor(SECRET, &token, &req, Some("co2"))
             .unwrap()
@@ -442,4 +442,117 @@ async fn final_http_cache_and_cursor_preserve_result_scope_and_hide_ancestors() 
     assert!(cache.get(wrong_ref).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), 6); // one complete five-file artifact, one manifest
     drop(active);
+}
+
+#[test]
+fn shared_pagination_helper_enforces_filter_limit_and_scan_cap() {
+    let total = 5_u64;
+    let all_items = [
+        json!({"item": {"name": "Carbon Dioxide"}, "amount": 1.0}),
+        json!({"item": {"name": "Methane"}, "amount": 2.0}),
+        json!({"item": {"name": "Carbon Monoxide"}, "amount": 3.0}),
+        json!({"item": {"name": "Water"}, "amount": 4.0}),
+        json!({"item": {"name": "Carbon Fiber"}, "amount": 5.0}),
+    ];
+    let (items, next, count) = paginate_filtered_lci(0, 2, Some("CARBON"), |offset, _| {
+        let end = (offset + 2).min(all_items.len());
+        Ok(LciPageChunk {
+            items: all_items[offset..end].to_vec(),
+            next_offset: (end < all_items.len()).then_some(end),
+            nonzero_count: total,
+        })
+    })
+    .unwrap();
+    assert_eq!(count, total);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["amount"], 1.0);
+    assert_eq!(items[1]["amount"], 3.0);
+    assert_eq!(next, Some(3));
+
+    let (rest, next, count) =
+        paginate_filtered_lci(next.unwrap(), 2, Some("CARBON"), |offset, _| {
+            let end = (offset + 2).min(all_items.len());
+            Ok(LciPageChunk {
+                items: all_items[offset..end].to_vec(),
+                next_offset: (end < all_items.len()).then_some(end),
+                nonzero_count: total,
+            })
+        })
+        .unwrap();
+    assert_eq!(count, total);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["amount"], 5.0);
+    assert_eq!(next, None);
+
+    // Scan cap stops after MAX_LCI_SCAN_ITEMS even with no matches and preserves resume offset.
+    let (empty, scan_next, scan_count) =
+        paginate_filtered_lci(0, 10, Some("no-match"), |offset, page_size| {
+            let total_rows = (MAX_LCI_SCAN_ITEMS + 50) as u64;
+            let count = page_size.min(MAX_LCI_SCAN_ITEMS + 50 - offset);
+            let next_offset = (offset + count < MAX_LCI_SCAN_ITEMS + 50).then_some(offset + count);
+            Ok(LciPageChunk {
+                items: vec![json!({"item": {"name": "other"}, "amount": 1.0}); count],
+                next_offset,
+                nonzero_count: total_rows,
+            })
+        })
+        .unwrap();
+    assert_eq!(empty, Vec::<Value>::new());
+    assert_eq!(scan_next, Some(MAX_LCI_SCAN_ITEMS));
+    assert_eq!(scan_count, (MAX_LCI_SCAN_ITEMS + 50) as u64);
+}
+
+#[test]
+fn shared_signed_cursor_and_query_limit_helpers_reject_invalid_inputs() {
+    let cursor = Cursor {
+        manifest_sha256: "a".repeat(64),
+        publication_id: Uuid::from_u128(1),
+        process: SourceProcess {
+            id: Uuid::from_u128(2),
+            version: "01.00.000".to_owned(),
+        },
+        filter: None,
+        offset: 7,
+    };
+    let token = encode_signed_cursor(SECRET, &cursor).unwrap();
+    assert!(decode_signed_cursor::<Cursor>(SECRET, "not-a-cursor").is_err());
+    assert!(
+        decode_signed_cursor::<Cursor>(b"different-secret-at-least-32-bytes!", &token).is_err()
+    );
+    let (payload, sig) = token.split_once('.').unwrap();
+    let tampered_sig = format!("{payload}.00{}", &sig[2..]);
+    assert!(decode_signed_cursor::<Cursor>(SECRET, &tampered_sig).is_err());
+
+    assert!(
+        validate_lci_query_limits(&Query::Lci {
+            limit: 0,
+            cursor: None,
+            filter: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_lci_query_limits(&Query::Lci {
+            limit: MAX_PAGE_SIZE + 1,
+            cursor: None,
+            filter: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_lci_query_limits(&Query::Lci {
+            limit: 1,
+            cursor: Some("a".repeat(MAX_CURSOR_BYTES + 1)),
+            filter: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_lci_query_limits(&Query::Lci {
+            limit: 1,
+            cursor: None,
+            filter: Some("a".repeat(MAX_FILTER_BYTES + 1)),
+        })
+        .is_err()
+    );
 }

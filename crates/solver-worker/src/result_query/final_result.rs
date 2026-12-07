@@ -1,9 +1,10 @@
 //! Explicit final Result protocol. Edge/Database authorize the exact scope on
 //! every call, including staging probes; a signed locator is never browser input.
 use super::{
-    Arc, Bytes, Deserialize, HeaderMap, HmacSha256, IntoResponse, Json, Lookup, MAX_PAGE_SIZE,
-    MAX_RESPONSE_BYTES, Mac, Query, QueryArtifactRef, Response, Serialize, Service, State,
-    StatusCode, SystemTime, UNIX_EPOCH, Uuid, Value, authenticate, json,
+    Arc, Bytes, Deserialize, HeaderMap, IntoResponse, Json, LciPageChunk, Lookup,
+    MAX_RESPONSE_BYTES, Query, QueryArtifactRef, Response, Serialize, Service, State, StatusCode,
+    Uuid, Value, authenticate_http_request, decode_signed_cursor, encode_signed_cursor,
+    failure_response, json, ok_json_response, paginate_filtered_lci, validate_lci_query_limits,
 };
 use crate::calculation_bundle::query_artifact::{
     ArtifactReader,
@@ -46,22 +47,15 @@ struct FinalCursor {
     offset: usize,
 }
 fn failure(status: StatusCode, code: &str) -> Response {
-    (
-        status,
-        Json(json!({"schemaVersion":RESPONSE_SCHEMA,"error":{"code":code}})),
-    )
-        .into_response()
+    failure_response(RESPONSE_SCHEMA, status, code)
 }
 pub(super) async fn query(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "clock_unavailable");
-    };
-    if authenticate(&service.secret, &headers, &bytes, now.as_secs()).is_err() {
-        return failure(StatusCode::UNAUTHORIZED, "invalid_service_signature");
+    if let Err((status, code)) = authenticate_http_request(&service.secret, &headers, &bytes) {
+        return failure(status, code);
     }
     let request: Request = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -97,15 +91,7 @@ pub(super) async fn query(
     })
     .await;
     match response {
-        Ok(Ok(value)) => (
-            StatusCode::OK,
-            [
-                ("content-type", "application/json"),
-                ("cache-control", "no-store"),
-            ],
-            value,
-        )
-            .into_response(),
+        Ok(Ok(value)) => ok_json_response(value),
         _ => failure(StatusCode::UNPROCESSABLE_ENTITY, "query_not_available"),
     }
 }
@@ -119,20 +105,7 @@ fn validate(request: &Request) -> anyhow::Result<()> {
     if let Scope::Readiness { selection_hash, .. } = &request.scope {
         crate::calculation_bundle::validate_sha256(selection_hash, "selection hash")?;
     }
-    if let Query::Lci {
-        limit,
-        cursor,
-        filter,
-    } = &request.query
-    {
-        anyhow::ensure!(
-            (1..=MAX_PAGE_SIZE).contains(limit)
-                && cursor.as_ref().is_none_or(|v| v.len() <= 4096)
-                && filter.as_ref().is_none_or(|v| v.len() <= 256),
-            "final query limits exceeded"
-        );
-    }
-    Ok(())
+    validate_lci_query_limits(&request.query)
 }
 fn execute(
     reader: &FinalQueryReader,
@@ -164,7 +137,7 @@ fn execute(
                 filtered_lci(reader, &request.result, offset, *limit, filter.as_deref())?;
             let next_cursor = next
                 .map(|offset| {
-                    encode_cursor(
+                    encode_signed_cursor(
                         secret,
                         &FinalCursor {
                             schema_version: "result.query.cursor.v2".to_owned(),
@@ -197,50 +170,14 @@ fn filtered_lci(
     limit: usize,
     filter: Option<&str>,
 ) -> anyhow::Result<(Vec<Value>, Option<usize>, u64)> {
-    let filter = filter.map(str::to_lowercase);
-    let mut offset = start;
-    let mut scanned = 0;
-    let mut items = vec![];
-    let mut bytes = 0;
-    loop {
-        let page = reader.lci(result.uuid, &result.version, offset, 128)?;
-        let count = page.nonzero_count;
-        if page.items.is_empty() {
-            return Ok((items, None, count));
-        }
-        for item in page.items {
-            offset += 1;
-            scanned += 1;
-            let value = serde_json::to_value(item)?;
-            if filter
-                .as_ref()
-                .is_none_or(|needle| value["item"].to_string().to_lowercase().contains(needle))
-            {
-                bytes += serde_json::to_vec(&value)?.len();
-                anyhow::ensure!(
-                    bytes <= MAX_RESPONSE_BYTES,
-                    "final LCI response exceeds limit"
-                );
-                items.push(value);
-            }
-            if items.len() == limit || scanned == 10_000 {
-                return Ok((items, ((offset as u64) < count).then_some(offset), count));
-            }
-        }
-        if page.next_offset.is_none() {
-            return Ok((items, None, count));
-        }
-    }
-}
-fn encode_cursor(secret: &[u8], cursor: &FinalCursor) -> anyhow::Result<String> {
-    let bytes = serde_json::to_vec(cursor)?;
-    let mut mac = HmacSha256::new_from_slice(secret)?;
-    mac.update(&bytes);
-    Ok(format!(
-        "{}.{}",
-        hex::encode(&bytes),
-        hex::encode(mac.finalize().into_bytes())
-    ))
+    paginate_filtered_lci(start, limit, filter, |offset, page_size| {
+        let page = reader.lci(result.uuid, &result.version, offset, page_size)?;
+        Ok(LciPageChunk {
+            items: page.items,
+            next_offset: page.next_offset,
+            nonzero_count: page.nonzero_count,
+        })
+    })
 }
 fn decode_cursor(
     secret: &[u8],
@@ -248,14 +185,7 @@ fn decode_cursor(
     request: &Request,
     filter: Option<&str>,
 ) -> anyhow::Result<FinalCursor> {
-    let (payload, signature) = token
-        .split_once('.')
-        .ok_or_else(|| anyhow::anyhow!("invalid final cursor"))?;
-    let bytes = hex::decode(payload)?;
-    let mut mac = HmacSha256::new_from_slice(secret)?;
-    mac.update(&bytes);
-    mac.verify_slice(&hex::decode(signature)?)?;
-    let cursor: FinalCursor = serde_json::from_slice(&bytes)?;
+    let cursor: FinalCursor = decode_signed_cursor(secret, token)?;
     anyhow::ensure!(
         cursor.schema_version == "result.query.cursor.v2"
             && cursor.scope == request.scope

@@ -20,8 +20,8 @@ checkPaths:
   - docs/scope-closure-contract.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #339: calculation semantics and descriptor ownership remain in Worker; pinned requests and artifact reuse validate opaque identity while historical evidence, provider rules and data-quality policy remain independent."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired lca_package_jobs/pgmq functions in package_db.rs and unused PACKAGE_QUEUE_NAME constant; worker_jobs package import/export payloads, fail-closed pgmq CLI guard, and artifact contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml
