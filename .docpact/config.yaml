@@ -1,8 +1,8 @@
 version: 1
 layout: repo
 lastReviewedAt: "2026-12-07"
-lastReviewedCommit: "c0d7b429e047c9d6c101d1ca92109b5daabfcc21"
-lastReviewedNote: "Worker #406: reviewed Tier-1 P0 runtime defect fixes (UMFPACK singular handle cleanup, ensure_prepared recovery, result_gc dry-run termination, tidas_cli pipe draining, singular diagnostic SQL WITH/logging, unified worker_jobs phase-lease snapshot_builder slot, bounded V1/V2 ZIP extraction, and S3 download timeouts/cancellation); repo ownership and contract rules remain unchanged."
+lastReviewedCommit: "dddfee548c3460c8d80d74108f66c6feb345e281"
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unused dashmap dependency, unreachable retired pgmq/lca_jobs/lca_package_jobs dead functions, and duplicate result_query v1/v2 pagination/cursor helpers; repo ownership and contract rules remain unchanged."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.

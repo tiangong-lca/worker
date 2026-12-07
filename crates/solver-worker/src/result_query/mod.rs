@@ -12,7 +12,7 @@ use axum::{
 };
 use cache::{Cache, Lookup};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
@@ -28,6 +28,10 @@ pub const RESPONSE_SCHEMA: &str = "result.query.response.v1";
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const SIGNATURE_MAX_AGE_SECONDS: u64 = 30;
+const MAX_CURSOR_BYTES: usize = 4096;
+const MAX_FILTER_BYTES: usize = 256;
+const LCI_FETCH_PAGE_SIZE: usize = 128;
+const MAX_LCI_SCAN_ITEMS: usize = 10_000;
 
 pub struct Service {
     cache: Arc<Cache>,
@@ -104,20 +108,47 @@ pub fn router(service: Arc<Service>) -> Router {
         .with_state(service)
 }
 
-fn failure(status: StatusCode, code: &str) -> Response {
+fn failure_response(schema_version: &str, status: StatusCode, code: &str) -> Response {
     (
         status,
-        Json(json!({"schemaVersion":RESPONSE_SCHEMA,"error":{"code":code}})),
+        Json(json!({"schemaVersion": schema_version, "error": {"code": code}})),
     )
         .into_response()
 }
 
-async fn query(State(service): State<Arc<Service>>, headers: HeaderMap, bytes: Bytes) -> Response {
+fn ok_json_response(value: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        value,
+    )
+        .into_response()
+}
+
+fn authenticate_http_request(
+    secret: &[u8],
+    headers: &HeaderMap,
+    bytes: &Bytes,
+) -> Result<(), (StatusCode, &'static str)> {
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "clock_unavailable");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "clock_unavailable"));
     };
-    if authenticate(&service.secret, &headers, &bytes, now.as_secs()).is_err() {
-        return failure(StatusCode::UNAUTHORIZED, "invalid_service_signature");
+    if authenticate(secret, headers, bytes, now.as_secs()).is_err() {
+        return Err((StatusCode::UNAUTHORIZED, "invalid_service_signature"));
+    }
+    Ok(())
+}
+
+fn failure(status: StatusCode, code: &str) -> Response {
+    failure_response(RESPONSE_SCHEMA, status, code)
+}
+
+async fn query(State(service): State<Arc<Service>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if let Err((status, code)) = authenticate_http_request(&service.secret, &headers, &bytes) {
+        return failure(status, code);
     }
     let request: QueryRequest = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
@@ -156,17 +187,30 @@ async fn query(State(service): State<Arc<Service>>, headers: HeaderMap, bytes: B
     })
     .await;
     match response {
-        Ok(Ok(value)) => (
-            StatusCode::OK,
-            [
-                ("content-type", "application/json"),
-                ("cache-control", "no-store"),
-            ],
-            value,
-        )
-            .into_response(),
+        Ok(Ok(value)) => ok_json_response(value),
         _ => failure(StatusCode::UNPROCESSABLE_ENTITY, "query_not_available"),
     }
+}
+
+fn validate_lci_query_limits(query: &Query) -> anyhow::Result<()> {
+    if let Query::Lci {
+        limit,
+        cursor,
+        filter,
+    } = query
+    {
+        anyhow::ensure!(
+            (1..=MAX_PAGE_SIZE).contains(limit)
+                && cursor
+                    .as_ref()
+                    .is_none_or(|value| value.len() <= MAX_CURSOR_BYTES)
+                && filter
+                    .as_ref()
+                    .is_none_or(|value| value.len() <= MAX_FILTER_BYTES),
+            "query limits exceeded"
+        );
+    }
+    Ok(())
 }
 
 fn validate_query(request: &QueryRequest) -> anyhow::Result<()> {
@@ -174,31 +218,8 @@ fn validate_query(request: &QueryRequest) -> anyhow::Result<()> {
         request.artifact.schema_version == crate::calculation_bundle::query_artifact::FORMAT,
         "v1 query requires v1 artifact"
     );
-    let version = request.process.version.as_bytes();
-    anyhow::ensure!(
-        version.len() == 9
-            && version[2] == b'.'
-            && version[5] == b'.'
-            && version
-                .iter()
-                .enumerate()
-                .all(|(i, c)| matches!(i, 2 | 5) || c.is_ascii_digit()),
-        "invalid source version"
-    );
-    if let Query::Lci {
-        limit,
-        cursor,
-        filter,
-    } = &request.query
-    {
-        anyhow::ensure!(
-            (1..=MAX_PAGE_SIZE).contains(limit)
-                && cursor.as_ref().is_none_or(|value| value.len() <= 4096)
-                && filter.as_ref().is_none_or(|value| value.len() <= 256),
-            "query limits exceeded"
-        );
-    }
-    Ok(())
+    crate::calculation_bundle::validate_version(&request.process.version, "source version")?;
+    validate_lci_query_limits(&request.query)
 }
 
 fn authenticate(secret: &[u8], headers: &HeaderMap, body: &[u8], now: u64) -> anyhow::Result<()> {
@@ -246,7 +267,7 @@ fn execute(reader: &QueryReader, secret: &[u8], request: &QueryRequest) -> anyho
                 filtered_lci(reader, &request.process, offset, *limit, filter.as_deref())?;
             let next_cursor = next
                 .map(|offset| {
-                    encode_cursor(
+                    encode_signed_cursor(
                         secret,
                         &Cursor {
                             manifest_sha256: request.artifact.manifest_sha256.clone(),
@@ -271,20 +292,29 @@ fn execute(reader: &QueryReader, secret: &[u8], request: &QueryRequest) -> anyho
     Ok(result)
 }
 
-fn filtered_lci(
-    reader: &QueryReader,
-    process: &SourceProcess,
+struct LciPageChunk<T> {
+    items: Vec<T>,
+    next_offset: Option<usize>,
+    nonzero_count: u64,
+}
+
+fn paginate_filtered_lci<T, F>(
     start: usize,
     limit: usize,
     filter: Option<&str>,
-) -> anyhow::Result<(Vec<Value>, Option<usize>, u64)> {
+    mut fetch_page: F,
+) -> anyhow::Result<(Vec<Value>, Option<usize>, u64)>
+where
+    T: Serialize,
+    F: FnMut(usize, usize) -> anyhow::Result<LciPageChunk<T>>,
+{
     let filter = filter.map(str::to_lowercase);
     let mut offset = start;
     let mut scanned = 0;
     let mut items = Vec::new();
     let mut bytes = 0;
     loop {
-        let page = reader.lci(process.id, &process.version, offset, 128)?;
+        let page = fetch_page(offset, LCI_FETCH_PAGE_SIZE)?;
         let count = page.nonzero_count;
         if page.items.is_empty() {
             return Ok((items, None, count));
@@ -301,7 +331,7 @@ fn filtered_lci(
                 anyhow::ensure!(bytes <= MAX_RESPONSE_BYTES, "LCI response exceeds limit");
                 items.push(value);
             }
-            if items.len() == limit || scanned == 10_000 {
+            if items.len() == limit || scanned == MAX_LCI_SCAN_ITEMS {
                 return Ok((items, ((offset as u64) < count).then_some(offset), count));
             }
         }
@@ -311,7 +341,24 @@ fn filtered_lci(
     }
 }
 
-fn encode_cursor(secret: &[u8], cursor: &Cursor) -> anyhow::Result<String> {
+fn filtered_lci(
+    reader: &QueryReader,
+    process: &SourceProcess,
+    start: usize,
+    limit: usize,
+    filter: Option<&str>,
+) -> anyhow::Result<(Vec<Value>, Option<usize>, u64)> {
+    paginate_filtered_lci(start, limit, filter, |offset, page_size| {
+        let page = reader.lci(process.id, &process.version, offset, page_size)?;
+        Ok(LciPageChunk {
+            items: page.items,
+            next_offset: page.next_offset,
+            nonzero_count: page.nonzero_count,
+        })
+    })
+}
+
+fn encode_signed_cursor<T: Serialize>(secret: &[u8], cursor: &T) -> anyhow::Result<String> {
     let bytes = serde_json::to_vec(cursor)?;
     let mut mac = HmacSha256::new_from_slice(secret)?;
     mac.update(&bytes);
@@ -321,12 +368,8 @@ fn encode_cursor(secret: &[u8], cursor: &Cursor) -> anyhow::Result<String> {
         hex::encode(mac.finalize().into_bytes())
     ))
 }
-fn decode_cursor(
-    secret: &[u8],
-    token: &str,
-    request: &QueryRequest,
-    filter: Option<&str>,
-) -> anyhow::Result<Cursor> {
+
+fn decode_signed_cursor<T: DeserializeOwned>(secret: &[u8], token: &str) -> anyhow::Result<T> {
     let (payload, signature) = token
         .split_once('.')
         .ok_or_else(|| anyhow::anyhow!("invalid cursor"))?;
@@ -334,7 +377,16 @@ fn decode_cursor(
     let mut mac = HmacSha256::new_from_slice(secret)?;
     mac.update(&bytes);
     mac.verify_slice(&hex::decode(signature)?)?;
-    let cursor: Cursor = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn decode_cursor(
+    secret: &[u8],
+    token: &str,
+    request: &QueryRequest,
+    filter: Option<&str>,
+) -> anyhow::Result<Cursor> {
+    let cursor: Cursor = decode_signed_cursor(secret, token)?;
     anyhow::ensure!(
         cursor.manifest_sha256 == request.artifact.manifest_sha256
             && cursor.publication_id == request.publication_id

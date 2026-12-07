@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Dedicated queue name for package worker jobs.
-pub const PACKAGE_QUEUE_NAME: &str = "lca_package_jobs";
 /// Unified `worker_jobs` queue name for package worker jobs.
 pub const PACKAGE_WORKER_QUEUE: &str = "package";
 /// Unified `worker_jobs` kind for TIDAS package exports.

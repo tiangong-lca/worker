@@ -26,8 +26,8 @@ checkPaths:
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hints, multi-output co-product allocation helper, and cross-repo RFC; default job payloads, snapshot contracts, and calculation identities remain unchanged."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 internal cleanup removing unused dashmap, unreachable retired pgmq/lca_jobs/lca_package_jobs code, and duplicate result_query v1/v2 pagination/cursor logic; job payloads, wire formats, signed-cursor bindings, and HTTP contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

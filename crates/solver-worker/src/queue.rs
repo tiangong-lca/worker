@@ -14,11 +14,9 @@ use crate::{
         validate_public_owner_draft_build_request,
     },
     db::{
-        AppState, SnapshotBuilderProcessFailure, archive_queue_message,
-        fetch_snapshot_index_document, handle_job_payload,
+        AppState, SnapshotBuilderProcessFailure, fetch_snapshot_index_document,
         handle_lcia_result_package_build_worker_job, handle_worker_jobs_job_payload,
-        latest_result_id_for_job, mark_result_cache_failed, read_one_queue_message,
-        snapshot_builder_process_failure_code, update_legacy_lca_job_status,
+        latest_result_id_for_job, mark_result_cache_failed, snapshot_builder_process_failure_code,
     },
     scope_closure::{
         SCOPE_CLOSURE_JOB_KIND, SCOPE_CLOSURE_REQUEST_SCHEMA_VERSION, execute_scope_closure_job,
@@ -2191,85 +2189,6 @@ fn solver_worker_phase(payload: &JobPayload) -> &'static str {
     }
 }
 
-/// Runs pgmq polling loop.
-#[instrument(skip(state))]
-pub async fn run_worker_loop(
-    state: Arc<AppState>,
-    queue_name: String,
-    vt_seconds: i32,
-    poll_interval: std::time::Duration,
-) -> anyhow::Result<()> {
-    loop {
-        match read_one_queue_message(&state.queue_pool, &queue_name, vt_seconds).await {
-            Ok(Some(message)) => {
-                let parsed = serde_json::from_value::<JobPayload>(message.payload.clone());
-                match parsed {
-                    Ok(payload) => {
-                        if let Err(err) =
-                            Box::pin(handle_job_payload(&state, payload.clone())).await
-                        {
-                            error!(error = %err, "job execution failed");
-                            let job_id = extract_job_id(&payload);
-                            let err_message = err.to_string();
-                            let diagnostics =
-                                build_failure_diagnostics(&state, &payload, &err).await;
-                            let _ = update_legacy_lca_job_status(
-                                &state.pool,
-                                job_id,
-                                "failed",
-                                diagnostics,
-                            )
-                            .await;
-                            let _ = mark_result_cache_failed(
-                                &state.pool,
-                                job_id,
-                                "job_execution_failed",
-                                &err_message,
-                            )
-                            .await;
-                        } else {
-                            info!("job completed");
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "invalid job payload");
-                        if let Some(job_id) = extract_job_id_from_raw_payload(&message.payload) {
-                            let err_message = format!("invalid job payload: {err}");
-                            let _ = update_legacy_lca_job_status(
-                                &state.pool,
-                                job_id,
-                                "failed",
-                                serde_json::json!({"error": err_message}),
-                            )
-                            .await;
-                            let _ = mark_result_cache_failed(
-                                &state.pool,
-                                job_id,
-                                "invalid_job_payload",
-                                &err_message,
-                            )
-                            .await;
-                        }
-                    }
-                }
-
-                if let Err(err) =
-                    archive_queue_message(&state.queue_pool, &queue_name, message.msg_id).await
-                {
-                    error!(error = %err, msg_id = message.msg_id, "failed to archive queue message");
-                }
-            }
-            Ok(None) => {
-                sleep(poll_interval).await;
-            }
-            Err(err) => {
-                error!(error = %err, "queue read error");
-                sleep(poll_interval).await;
-            }
-        }
-    }
-}
-
 fn extract_job_id(payload: &JobPayload) -> uuid::Uuid {
     match payload {
         JobPayload::PrepareFactorization { job_id, .. }
@@ -2285,13 +2204,6 @@ fn extract_job_id(payload: &JobPayload) -> uuid::Uuid {
             closure_check_id, ..
         } => *closure_check_id,
     }
-}
-
-fn extract_job_id_from_raw_payload(payload: &Value) -> Option<Uuid> {
-    payload
-        .get("job_id")
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
 #[cfg(test)]

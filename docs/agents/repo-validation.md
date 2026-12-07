@@ -42,8 +42,8 @@ checkPaths:
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hint and multi-output co-product conservation unit proofs; baseline validation gates unchanged."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup (unused dashmap removal, retired pgmq/lca_jobs/lca_package_jobs dead-function removal, and shared result_query pagination/signed-cursor helpers with unit proofs); baseline validation gates remain unchanged."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml

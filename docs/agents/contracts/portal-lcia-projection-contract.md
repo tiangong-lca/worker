@@ -26,8 +26,8 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #350: verified Release-owned final Result v2 reader, bounded signed cache/query protocol, actual compressed producer fixtures and scoped libz-sys fix; v1 calculation and Portal projection semantics retained."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs/queue.rs and deduplicating internal result_query helpers; V3 Portal LCIA projection schemas, hashes, staging, and package binding remain unchanged."
 related:
   - ../../../AGENTS.md
   - ../../../.docpact/config.yaml

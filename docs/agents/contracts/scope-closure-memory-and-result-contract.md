@@ -28,8 +28,8 @@ checkPaths:
   - docs/agents/contracts/scope-closure-provider-result.v1.schema.json
   - docs/agents/contracts/scope-closure-provider-owned-result.v1.schema.json
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #339: calculation semantics and descriptor ownership remain in Worker; pinned requests and artifact reuse validate opaque identity while historical evidence, provider rules and data-quality policy remain independent."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs/queue.rs; scope-closure memory bounds, v4/v3 canonical issue semantics, and staged publication remain unchanged."
 related:
   - ../../../AGENTS.md
   - ../../../.docpact/config.yaml

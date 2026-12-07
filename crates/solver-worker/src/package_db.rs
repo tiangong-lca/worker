@@ -11,7 +11,7 @@ use crate::{
         clear_runtime_export_traversal_cache, execute_export_package, execute_import_package,
     },
     package_retention::{default_package_artifact_retention_days, refresh_import_source_retention},
-    package_types::{PACKAGE_QUEUE_NAME, PackageArtifactKind, PackageJobPayload},
+    package_types::{PackageArtifactKind, PackageJobPayload},
 };
 
 /// Package worker continuation after one execution pass.
@@ -92,19 +92,6 @@ impl PackageArtifactInsert {
             metadata,
         ))
     }
-}
-
-/// Rejects the retired legacy package-job lifecycle explicitly.
-#[instrument(skip(_pool, _diagnostics))]
-pub async fn update_package_job_status(
-    _pool: &PgPool,
-    job_id: Uuid,
-    status: &str,
-    _diagnostics: Value,
-) -> anyhow::Result<f64> {
-    Err(anyhow::anyhow!(
-        "legacy lca_package_jobs lifecycle is retired by database schema cutover; package job {job_id} cannot transition to {status}; use the worker-jobs backend"
-    ))
 }
 
 /// Inserts one `lca_package_artifacts` row.
@@ -280,29 +267,6 @@ pub fn extract_package_job_id(payload: &PackageJobPayload) -> Uuid {
     }
 }
 
-/// Extracts `job_id` from raw queue JSON.
-#[must_use]
-pub fn extract_package_job_id_from_raw_payload(payload: &Value) -> Option<Uuid> {
-    payload
-        .get("job_id")
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
-}
-
-/// Enqueues one package payload back onto the package queue.
-#[instrument(skip(pool, payload))]
-pub async fn enqueue_package_job_payload(
-    pool: &PgPool,
-    payload: &PackageJobPayload,
-) -> anyhow::Result<i64> {
-    let row = sqlx::query("SELECT pgmq.send($1, $2::jsonb) AS msg_id")
-        .bind(PACKAGE_QUEUE_NAME)
-        .bind(serde_json::to_value(payload)?)
-        .fetch_one(pool)
-        .await?;
-    Ok(row.try_get::<i64, _>("msg_id")?)
-}
-
 /// Returns whether one package job error is likely transient and worth retrying.
 #[must_use]
 pub fn is_retryable_package_job_error(err: &anyhow::Error) -> bool {
@@ -324,30 +288,18 @@ pub fn is_retryable_package_job_error(err: &anyhow::Error) -> bool {
                 || lowered.contains("unexpected eof")))
 }
 
-/// Re-enqueues one package payload after incrementing the retry attempt, if budget remains.
-#[instrument(skip(_pool, payload, _error_message))]
-pub async fn reschedule_retryable_package_job(
-    _pool: &PgPool,
-    payload: &PackageJobPayload,
-    _error_message: &str,
-) -> anyhow::Result<bool> {
-    let job_id = extract_package_job_id(payload);
-    Err(anyhow::anyhow!(
-        "legacy lca_package_jobs retry lifecycle is retired by database schema cutover; package job {job_id} must be retried through worker_jobs"
-    ))
-}
-
-/// Executes one package queue payload end-to-end.
+/// Executes one package payload to completion without re-enqueuing via a legacy queue.
 #[instrument(skip(state))]
 pub async fn handle_package_job_payload(
     state: &AppState,
-    payload: PackageJobPayload,
+    mut payload: PackageJobPayload,
 ) -> anyhow::Result<()> {
-    match handle_package_job_payload_once(state, payload).await? {
-        PackageJobContinuation::Complete => Ok(()),
-        PackageJobContinuation::Continue { next_payload, .. } => {
-            let _ = enqueue_package_job_payload(&state.pool, &next_payload).await?;
-            Ok(())
+    loop {
+        match handle_package_job_payload_once(state, payload).await? {
+            PackageJobContinuation::Complete => return Ok(()),
+            PackageJobContinuation::Continue { next_payload, .. } => {
+                payload = next_payload;
+            }
         }
     }
 }
@@ -486,13 +438,9 @@ fn is_undefined_table(err: &sqlx::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
-    use serde_json::json;
     use uuid::Uuid;
 
-    use super::{
-        extract_package_job_id, extract_package_job_id_from_raw_payload,
-        is_retryable_package_job_error,
-    };
+    use super::{extract_package_job_id, is_retryable_package_job_error};
     use crate::package_types::{PackageExportScope, PackageJobPayload};
 
     #[test]
@@ -505,18 +453,6 @@ mod tests {
         };
 
         assert_eq!(extract_package_job_id(&payload), Uuid::nil());
-    }
-
-    #[test]
-    fn extract_job_id_from_raw_payload() {
-        let payload = json!({
-            "job_id": Uuid::nil().to_string()
-        });
-
-        assert_eq!(
-            extract_package_job_id_from_raw_payload(&payload),
-            Some(Uuid::nil())
-        );
     }
 
     #[test]

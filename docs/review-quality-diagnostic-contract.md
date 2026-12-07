@@ -29,8 +29,8 @@ checkPaths:
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
 lastReviewedAt: 2026-12-07
-lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
-lastReviewedNote: "Worker #401: reviewed opt-in explicit provider hint enum additions in compiled_graph.rs; Review Admin quality diagnostic keeps default signed-flow-balance-v1 behavior and unchanged report contract."
+lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
+lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs; Review Admin quality diagnostic job, joint pending-review matrix, and informational report contract remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml
