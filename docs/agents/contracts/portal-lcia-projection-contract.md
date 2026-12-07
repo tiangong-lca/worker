@@ -25,8 +25,8 @@ checkPaths:
   - crates/solver-worker/src/worker_jobs.rs
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
-lastReviewedAt: 2026-11-20
-lastReviewedCommit: d427c6928a01df3fcae0211acbd078f028bda6b7
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
 lastReviewedNote: "Worker #350: verified Release-owned final Result v2 reader, bounded signed cache/query protocol, actual compressed producer fixtures and scoped libz-sys fix; v1 calculation and Portal projection semantics retained."
 related:
   - ../../../AGENTS.md

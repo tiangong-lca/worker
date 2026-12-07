@@ -41,8 +41,8 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: ed31ff68b81c70f9d7469695859da010f2f456b8
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
 lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hint and multi-output co-product conservation unit proofs; baseline validation gates unchanged."
 related:
   - ../../AGENTS.md

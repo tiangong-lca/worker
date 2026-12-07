@@ -2,7 +2,7 @@ use anyhow::Context;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::{Cursor, Read, Seek, Write, copy},
+    io::{Read, Seek, Write, copy},
     path::Path,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -1861,35 +1861,28 @@ fn is_undefined_table(err: &sqlx::Error) -> bool {
     }
 }
 
+fn extract_package_zip_file_to_tempdir(zip_path: &Path) -> anyhow::Result<TempDir> {
+    let tempdir = tempfile::tempdir().context("create temp dir for package validation")?;
+    let file =
+        File::open(zip_path).with_context(|| format!("open package ZIP {}", zip_path.display()))?;
+    partial_import::extract_zip_reader_bounded(
+        file,
+        tempdir.path(),
+        &crate::resource::CancellationToken::default(),
+        partial_import::DEFAULT_ZIP_EXTRACT_LIMITS,
+    )?;
+    Ok(tempdir)
+}
+
+#[cfg(test)]
 fn extract_package_zip_to_tempdir(zip_bytes: &[u8]) -> anyhow::Result<TempDir> {
     let tempdir = tempfile::tempdir().context("create temp dir for package validation")?;
-    let cursor = Cursor::new(zip_bytes.to_vec());
-    let mut archive = ZipArchive::new(cursor).context("open package ZIP for validation")?;
-
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).context("read package ZIP entry")?;
-        let relative_path = entry
-            .enclosed_name()
-            .ok_or_else(|| anyhow::anyhow!("package ZIP contains unsafe entry path"))?;
-        let output_path = tempdir.path().join(relative_path);
-
-        if entry.is_dir() {
-            fs::create_dir_all(&output_path)
-                .with_context(|| format!("create extracted dir {}", output_path.display()))?;
-            continue;
-        }
-
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create extracted dir {}", parent.display()))?;
-        }
-
-        let mut output_file = File::create(&output_path)
-            .with_context(|| format!("create extracted file {}", output_path.display()))?;
-        copy(&mut entry, &mut output_file)
-            .with_context(|| format!("write extracted file {}", output_path.display()))?;
-    }
-
+    partial_import::extract_zip_reader_bounded(
+        std::io::Cursor::new(zip_bytes),
+        tempdir.path(),
+        &crate::resource::CancellationToken::default(),
+        partial_import::DEFAULT_ZIP_EXTRACT_LIMITS,
+    )?;
     Ok(tempdir)
 }
 
@@ -2145,15 +2138,27 @@ pub async fn execute_import_package(
         ));
     }
 
-    let zip_bytes = state
+    let download_dir = tempfile::tempdir().context("create temp dir for package download")?;
+    let zip_path = download_dir.path().join("import-source.zip");
+    let _ = state
         .object_store
-        .download_object_url(&source_artifact.artifact_url)
+        .download_object_url_to_file(
+            &source_artifact.artifact_url,
+            &zip_path,
+            crate::storage::ObjectTransferOptions::new(partial_import::MAX_ZIP_BYTES),
+        )
         .await?;
-    let extracted_dir = extract_package_zip_to_tempdir(zip_bytes.as_slice())?;
+    let extract_zip_path = zip_path.clone();
+    let extracted_dir =
+        tokio::task::spawn_blocking(move || extract_package_zip_file_to_tempdir(&extract_zip_path))
+            .await??;
     let validation_input = extracted_dir.path().to_path_buf();
     let validation_report =
         tokio::task::spawn_blocking(move || run_tidas_validation(&validation_input)).await??;
-    let package_entries = parse_package_entries(zip_bytes.as_slice())?;
+    let parse_zip_path = zip_path.clone();
+    let package_entries =
+        tokio::task::spawn_blocking(move || parse_package_entries_from_file(&parse_zip_path))
+            .await??;
     if let Some(report_document) =
         preflight_import_validation(&package_entries, &validation_report)?
     {
@@ -2492,9 +2497,21 @@ fn build_package_zip(
     Ok(temp)
 }
 
+fn parse_package_entries_from_file(zip_path: &Path) -> anyhow::Result<Vec<PackageEntry>> {
+    let file =
+        File::open(zip_path).with_context(|| format!("open package ZIP {}", zip_path.display()))?;
+    parse_package_entries_from_reader(file)
+}
+
+#[cfg(test)]
 fn parse_package_entries(zip_bytes: &[u8]) -> anyhow::Result<Vec<PackageEntry>> {
-    let cursor = Cursor::new(zip_bytes.to_vec());
-    let mut archive = ZipArchive::new(cursor)?;
+    parse_package_entries_from_reader(std::io::Cursor::new(zip_bytes))
+}
+
+fn parse_package_entries_from_reader<R: Read + Seek>(
+    reader: R,
+) -> anyhow::Result<Vec<PackageEntry>> {
+    let mut archive = ZipArchive::new(reader)?;
 
     let manifest_content = read_zip_file_string(&mut archive, "manifest.json")?;
     if let Some(content) = manifest_content
@@ -3077,8 +3094,20 @@ fn read_zip_file_string<R: Read + Seek>(
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
+    anyhow::ensure!(
+        file.size() <= partial_import::MAX_DOCUMENT_BYTES,
+        "import_document_capacity_exceeded"
+    );
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(partial_import::MAX_DOCUMENT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        u64::try_from(bytes.len())? <= partial_import::MAX_DOCUMENT_BYTES,
+        "import_document_capacity_exceeded"
+    );
+    let content = String::from_utf8(bytes)
+        .with_context(|| format!("ZIP entry {file_path} is not valid UTF-8"))?;
     Ok(Some(content))
 }
 
@@ -5375,6 +5404,57 @@ mod tests {
 
         assert!(manifest_path.exists());
         assert!(process_path.exists());
+    }
+
+    #[test]
+    fn v1_extract_package_zip_rejects_oversized_entry_and_symlink() {
+        // 1. Oversized single entry (> MAX_DOCUMENT_BYTES = 16 MiB) compresses tiny with Deflate
+        // and must be rejected by V1 extraction instead of writing unbounded bytes to disk.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer
+                .start_file("processes/bomb.json", options)
+                .expect("start bomb entry");
+            let chunk = vec![0_u8; 64 * 1024];
+            let mut written = 0_u64;
+            while written <= super::partial_import::MAX_DOCUMENT_BYTES {
+                writer.write_all(&chunk).expect("write bomb chunk");
+                written += u64::try_from(chunk.len()).unwrap();
+            }
+            writer.finish().expect("finish bomb zip");
+        }
+        let bomb_zip = cursor.into_inner();
+        let err = extract_package_zip_to_tempdir(bomb_zip.as_slice())
+            .expect_err("V1 extractor must reject entries exceeding MAX_DOCUMENT_BYTES");
+        assert!(
+            err.to_string()
+                .contains("import_document_capacity_exceeded"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Symlink entry must also be rejected by V1 extraction.
+        let mut symlink_cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut symlink_cursor);
+            writer
+                .add_symlink(
+                    "processes/link.json",
+                    "/etc/passwd",
+                    SimpleFileOptions::default(),
+                )
+                .expect("add symlink");
+            writer.finish().expect("finish symlink zip");
+        }
+        let symlink_zip = symlink_cursor.into_inner();
+        let err = extract_package_zip_to_tempdir(symlink_zip.as_slice())
+            .expect_err("V1 extractor must reject symlink entries");
+        assert!(
+            err.to_string().contains("import_zip_symlink"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

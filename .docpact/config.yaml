@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-12-06"
-lastReviewedCommit: "ed31ff68b81c70f9d7469695859da010f2f456b8"
-lastReviewedNote: "Worker #401: registered docs/rfc-explicit-provider-and-multi-output.md and reviewed opt-in explicit defaultProvider hints and multi-output allocation helper with unchanged default signed-flow-balance-v1 and tidas-reference-allocation-v5 contracts."
+lastReviewedAt: "2026-12-07"
+lastReviewedCommit: "c0d7b429e047c9d6c101d1ca92109b5daabfcc21"
+lastReviewedNote: "Worker #406: reviewed Tier-1 P0 runtime defect fixes (UMFPACK singular handle cleanup, ensure_prepared recovery, result_gc dry-run termination, tidas_cli pipe draining, singular diagnostic SQL WITH/logging, unified worker_jobs phase-lease snapshot_builder slot, bounded V1/V2 ZIP extraction, and S3 download timeouts/cancellation); repo ownership and contract rules remain unchanged."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.

@@ -25,8 +25,8 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: ed31ff68b81c70f9d7469695859da010f2f456b8
+lastReviewedAt: 2026-12-07
+lastReviewedCommit: c0d7b429e047c9d6c101d1ca92109b5daabfcc21
 lastReviewedNote: "Worker #401: reviewed opt-in explicit defaultProvider hints, multi-output co-product allocation helper, and cross-repo RFC; default job payloads, snapshot contracts, and calculation identities remain unchanged."
 related:
   - AGENTS.md

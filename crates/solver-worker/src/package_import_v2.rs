@@ -22,13 +22,13 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    io::{BufRead, BufReader, BufWriter},
+    io::{BufRead, BufReader, BufWriter, Seek},
     path::PathBuf,
 };
 
-const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DOCUMENTS: usize = 100_000;
 const MAX_EDGES: usize = 1_000_000;
 const MAX_GROUP_DOCUMENTS: usize = 50_000;
@@ -220,10 +220,28 @@ fn read_json(path: &Path) -> anyhow::Result<Value> {
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
-fn extract(zip_path: &Path, root: &Path, cancel: &CancellationToken) -> anyhow::Result<()> {
-    let mut archive = ZipArchive::new(File::open(zip_path)?)?;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ZipExtractLimits {
+    pub(super) entries: usize,
+    pub(super) document_bytes: u64,
+    pub(super) extracted_bytes: u64,
+}
+
+pub(super) const DEFAULT_ZIP_EXTRACT_LIMITS: ZipExtractLimits = ZipExtractLimits {
+    entries: MAX_DOCUMENTS * 3,
+    document_bytes: MAX_DOCUMENT_BYTES,
+    extracted_bytes: MAX_EXTRACTED_BYTES,
+};
+
+pub(super) fn extract_zip_reader_bounded<R: Read + Seek>(
+    reader: R,
+    root: &Path,
+    cancel: &CancellationToken,
+    limits: ZipExtractLimits,
+) -> anyhow::Result<()> {
+    let mut archive = ZipArchive::new(reader)?;
     anyhow::ensure!(
-        archive.len() <= MAX_DOCUMENTS * 3,
+        archive.len() <= limits.entries,
         "import_archive_entry_capacity_exceeded"
     );
     let mut paths = BTreeSet::new();
@@ -241,35 +259,54 @@ fn extract(zip_path: &Path, root: &Path, cancel: &CancellationToken) -> anyhow::
                 .is_none_or(|mode| mode & 0o170_000 != 0o120_000),
             "import_zip_symlink"
         );
-        total = total
-            .checked_add(entry.size())
-            .ok_or_else(|| anyhow::anyhow!("import_archive_size_overflow"))?;
-        anyhow::ensure!(
-            total <= MAX_EXTRACTED_BYTES,
-            "import_archive_capacity_exceeded"
-        );
         let output = root.join(relative);
         if entry.is_dir() {
             fs::create_dir_all(output)?;
             continue;
         }
         anyhow::ensure!(
-            entry.size() <= MAX_DOCUMENT_BYTES,
+            entry.size() <= limits.document_bytes,
             "import_document_capacity_exceeded"
+        );
+        let declared_total = total
+            .checked_add(entry.size())
+            .ok_or_else(|| anyhow::anyhow!("import_archive_size_overflow"))?;
+        anyhow::ensure!(
+            declared_total <= limits.extracted_bytes,
+            "import_archive_capacity_exceeded"
         );
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Bound actual decompressed bytes rather than trusting ZIP header sizes.
+        let remaining = limits.extracted_bytes.saturating_sub(total);
+        let read_limit = limits.document_bytes.min(remaining);
         let copied = copy(
-            &mut (&mut entry).take(MAX_DOCUMENT_BYTES + 1),
+            &mut (&mut entry).take(read_limit.saturating_add(1)),
             &mut File::create(output)?,
         )?;
         anyhow::ensure!(
-            copied <= MAX_DOCUMENT_BYTES,
+            copied <= limits.document_bytes,
             "import_document_capacity_exceeded"
+        );
+        total = total
+            .checked_add(copied)
+            .ok_or_else(|| anyhow::anyhow!("import_archive_size_overflow"))?;
+        anyhow::ensure!(
+            total <= limits.extracted_bytes,
+            "import_archive_capacity_exceeded"
         );
     }
     Ok(())
+}
+
+fn extract(zip_path: &Path, root: &Path, cancel: &CancellationToken) -> anyhow::Result<()> {
+    extract_zip_reader_bounded(
+        File::open(zip_path)?,
+        root,
+        cancel,
+        DEFAULT_ZIP_EXTRACT_LIMITS,
+    )
 }
 
 fn files_in(root: &Path) -> anyhow::Result<Vec<String>> {
@@ -1974,5 +2011,127 @@ mod tests {
         new_issues.sort();
         assert_eq!(old_issues, new_issues);
         assert_eq!(result["binary_version"], tidas_cli::expected_version());
+    }
+
+    fn forge_zip_uncompressed_sizes_to_zero(zip_bytes: &mut [u8]) {
+        // Patch both local file headers (PK\x03\x04, uncompressed size at +22..+26)
+        // and central directory headers (PK\x01\x02, uncompressed size at +24..+28) to 0.
+        let mut idx = 0;
+        while idx + 4 <= zip_bytes.len() {
+            if &zip_bytes[idx..idx + 4] == b"PK\x03\x04" && idx + 26 <= zip_bytes.len() {
+                zip_bytes[idx + 22..idx + 26].copy_from_slice(&0_u32.to_le_bytes());
+                idx += 26;
+                continue;
+            }
+            if &zip_bytes[idx..idx + 4] == b"PK\x01\x02" && idx + 28 <= zip_bytes.len() {
+                zip_bytes[idx + 24..idx + 28].copy_from_slice(&0_u32.to_le_bytes());
+                idx += 28;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
+    #[test]
+    fn extract_rejects_zip_bomb_with_forged_zero_header_sizes() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for index in 0..3 {
+                writer
+                    .start_file(format!("processes/doc_{index}.json"), options)
+                    .expect("start file");
+                writer.write_all(&[b'a'; 4_096]).expect("write payload");
+            }
+            writer.finish().expect("finish zip");
+        }
+        let mut forged = cursor.into_inner();
+        forge_zip_uncompressed_sizes_to_zero(&mut forged);
+
+        // Forged headers declare size=0 (sum=0 <= 6000), while actual decompressed bytes = 12288 > 6000.
+        // Extraction must reject the archive (either via zip's declared-size check or our actual-byte cap)
+        // and must never write more than max_extracted_bytes + 1 bytes to disk.
+        let dest = TempDir::new().expect("tempdir");
+        let err = extract_zip_reader_bounded(
+            std::io::Cursor::new(forged),
+            dest.path(),
+            &CancellationToken::default(),
+            ZipExtractLimits {
+                entries: 10,
+                document_bytes: 5_000,
+                extracted_bytes: 6_000,
+            },
+        )
+        .expect_err("forged-header zip bomb must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("import_archive_capacity_exceeded")
+                || message.contains("larger than its declared uncompressed size"),
+            "unexpected error: {err:#}"
+        );
+        let written_bytes: u64 = files_in(dest.path())
+            .expect("list extracted files")
+            .into_iter()
+            .map(|rel| fs::metadata(dest.path().join(rel)).map_or(0, |m| m.len()))
+            .sum();
+        assert!(
+            written_bytes <= 6_001,
+            "extracted bytes {written_bytes} exceeded bounded ceiling"
+        );
+    }
+
+    #[test]
+    fn extract_enforces_total_and_per_document_decompressed_limits() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for index in 0..3 {
+                writer
+                    .start_file(format!("processes/doc_{index}.json"), options)
+                    .expect("start file");
+                writer.write_all(&[b'a'; 4_096]).expect("write payload");
+            }
+            writer.finish().expect("finish zip");
+        }
+        let archive = cursor.into_inner();
+
+        let dest = TempDir::new().expect("tempdir");
+        let err = extract_zip_reader_bounded(
+            std::io::Cursor::new(&archive),
+            dest.path(),
+            &CancellationToken::default(),
+            ZipExtractLimits {
+                entries: 10,
+                document_bytes: 5_000,
+                extracted_bytes: 6_000,
+            },
+        )
+        .expect_err("total extracted bytes over limit must fail");
+        assert!(
+            err.to_string().contains("import_archive_capacity_exceeded"),
+            "unexpected error: {err:#}"
+        );
+
+        let dest_doc = TempDir::new().expect("tempdir");
+        let err = extract_zip_reader_bounded(
+            std::io::Cursor::new(&archive),
+            dest_doc.path(),
+            &CancellationToken::default(),
+            ZipExtractLimits {
+                entries: 10,
+                document_bytes: 2_048,
+                extracted_bytes: 20_000,
+            },
+        )
+        .expect_err("single document over limit must fail");
+        assert!(
+            err.to_string()
+                .contains("import_document_capacity_exceeded"),
+            "unexpected error: {err:#}"
+        );
     }
 }

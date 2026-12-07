@@ -201,16 +201,10 @@ impl UmfpackFactorization {
             )
         };
 
-        if symbolic_status == UMFPACK_WARNING_SINGULAR {
-            return Err(UmfpackError::SingularMatrix);
-        }
-        if symbolic_status != UMFPACK_OK {
-            return Err(UmfpackError::SymbolicStatus {
-                status: symbolic_status,
-            });
-        }
-
-        let symbolic = NonNull::new(symbolic_ptr).ok_or(UmfpackError::NullHandle)?;
+        // SAFETY: symbolic_ptr was produced by UMFPACK symbolic and may be released by UMFPACK.
+        let symbolic = unsafe {
+            finalize_symbolic_handle(symbolic_ptr, symbolic_status, umfpack_di_free_symbolic)
+        }?;
         let mut numeric_ptr: *mut c_void = ptr::null_mut();
 
         // SAFETY: symbolic is produced by UMFPACK symbolic, and matrix is valid.
@@ -226,26 +220,16 @@ impl UmfpackFactorization {
             )
         };
 
-        if numeric_status == UMFPACK_WARNING_SINGULAR {
-            // SAFETY: symbolic came from UMFPACK and can be released now.
-            unsafe {
-                let mut s = symbolic.as_ptr();
-                umfpack_di_free_symbolic(&raw mut s);
-            }
-            return Err(UmfpackError::SingularMatrix);
-        }
-        if numeric_status != UMFPACK_OK {
-            // SAFETY: symbolic came from UMFPACK and can be released now.
-            unsafe {
-                let mut s = symbolic.as_ptr();
-                umfpack_di_free_symbolic(&raw mut s);
-            }
-            return Err(UmfpackError::NumericStatus {
-                status: numeric_status,
-            });
-        }
-
-        let numeric = NonNull::new(numeric_ptr).ok_or(UmfpackError::NullHandle)?;
+        // SAFETY: symbolic and numeric_ptr were produced by UMFPACK and may be released by UMFPACK.
+        let numeric = unsafe {
+            finalize_numeric_handles(
+                symbolic,
+                numeric_ptr,
+                numeric_status,
+                umfpack_di_free_symbolic,
+                umfpack_di_free_numeric,
+            )
+        }?;
 
         Ok(Self {
             matrix,
@@ -332,6 +316,65 @@ impl UmfpackFactorization {
     pub fn matrix(&self) -> &CscMatrix {
         &self.matrix
     }
+}
+
+// Finalizes a UMFPACK symbolic handle, freeing any allocated object on warning/error exits.
+unsafe fn finalize_symbolic_handle(
+    mut symbolic_ptr: *mut c_void,
+    symbolic_status: i32,
+    free_symbolic: unsafe extern "C" fn(*mut *mut c_void),
+) -> Result<NonNull<c_void>, UmfpackError> {
+    if symbolic_status != UMFPACK_OK {
+        if !symbolic_ptr.is_null() {
+            // SAFETY: Caller guarantees symbolic_ptr is owned by UMFPACK and compatible with free_symbolic.
+            unsafe { free_symbolic(&raw mut symbolic_ptr) };
+        }
+        if symbolic_status == UMFPACK_WARNING_SINGULAR {
+            return Err(UmfpackError::SingularMatrix);
+        }
+        return Err(UmfpackError::SymbolicStatus {
+            status: symbolic_status,
+        });
+    }
+    NonNull::new(symbolic_ptr).ok_or(UmfpackError::NullHandle)
+}
+
+// Finalizes a UMFPACK numeric handle, releasing both numeric (when non-null) and symbolic on error exits.
+unsafe fn finalize_numeric_handles(
+    symbolic: NonNull<c_void>,
+    mut numeric_ptr: *mut c_void,
+    numeric_status: i32,
+    free_symbolic: unsafe extern "C" fn(*mut *mut c_void),
+    free_numeric: unsafe extern "C" fn(*mut *mut c_void),
+) -> Result<NonNull<c_void>, UmfpackError> {
+    if numeric_status != UMFPACK_OK {
+        // SAFETY: UMFPACK still allocates a full Numeric object on UMFPACK_WARNING_SINGULAR;
+        // release any non-null numeric handle along with symbolic before returning the error.
+        unsafe {
+            if !numeric_ptr.is_null() {
+                free_numeric(&raw mut numeric_ptr);
+            }
+            let mut s = symbolic.as_ptr();
+            free_symbolic(&raw mut s);
+        }
+        if numeric_status == UMFPACK_WARNING_SINGULAR {
+            return Err(UmfpackError::SingularMatrix);
+        }
+        return Err(UmfpackError::NumericStatus {
+            status: numeric_status,
+        });
+    }
+
+    let Some(numeric) = NonNull::new(numeric_ptr) else {
+        // SAFETY: Caller owns symbolic; free it before reporting NullHandle.
+        unsafe {
+            let mut s = symbolic.as_ptr();
+            free_symbolic(&raw mut s);
+        }
+        return Err(UmfpackError::NullHandle);
+    };
+
+    Ok(numeric)
 }
 
 // Accumulate b - A*x in column order on the validated, already cached CSC.
@@ -456,5 +499,132 @@ mod tests {
 
         assert_relative_eq!(x[0], 0.2, epsilon = 1e-10);
         assert_relative_eq!(x[1], 0.2, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn singular_matrix_factorization_returns_singular_error() {
+        // Two identical columns make the 2x2 matrix singular; UMFPACK still allocates Numeric
+        // when returning UMFPACK_WARNING_SINGULAR.
+        let matrix = CscMatrix::new(
+            2,
+            2,
+            vec![0, 2, 4],
+            vec![0, 1, 0, 1],
+            vec![1.0, 1.0, 1.0, 1.0],
+        )
+        .expect("valid matrix");
+        let err = UmfpackFactorization::factorize(matrix, UmfpackNumericOptions::default())
+            .expect_err("singular matrix must fail factorization");
+        assert!(matches!(err, crate::UmfpackError::SingularMatrix));
+    }
+
+    #[test]
+    fn finalize_numeric_handles_frees_numeric_and_symbolic_on_singular_error_and_null() {
+        use std::{
+            ffi::c_void,
+            ptr::{self, NonNull},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        static FREE_SYMBOLIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FREE_NUMERIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_free_symbolic(ptr_slot: *mut *mut c_void) {
+            FREE_SYMBOLIC_CALLS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: Test passes a valid stack slot pointer.
+            unsafe {
+                *ptr_slot = ptr::null_mut();
+            }
+        }
+
+        unsafe extern "C" fn mock_free_numeric(ptr_slot: *mut *mut c_void) {
+            FREE_NUMERIC_CALLS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: Test passes a valid stack slot pointer.
+            unsafe {
+                *ptr_slot = ptr::null_mut();
+            }
+        }
+
+        FREE_SYMBOLIC_CALLS.store(0, Ordering::SeqCst);
+        FREE_NUMERIC_CALLS.store(0, Ordering::SeqCst);
+        let mut sym_dummy = 1_u8;
+        let mut num_dummy = 2_u8;
+        let symbolic = NonNull::from(&mut sym_dummy).cast::<c_void>();
+        let numeric_ptr = (&raw mut num_dummy).cast::<c_void>();
+
+        // Singular warning with allocated numeric handle must free BOTH numeric and symbolic.
+        let err = unsafe {
+            super::finalize_numeric_handles(
+                symbolic,
+                numeric_ptr,
+                super::UMFPACK_WARNING_SINGULAR,
+                mock_free_symbolic,
+                mock_free_numeric,
+            )
+        }
+        .expect_err("singular status must error");
+        assert!(matches!(err, crate::UmfpackError::SingularMatrix));
+        assert_eq!(FREE_NUMERIC_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(FREE_SYMBOLIC_CALLS.load(Ordering::SeqCst), 1);
+
+        // Other non-OK numeric status with non-null handle must also free BOTH.
+        let err = unsafe {
+            super::finalize_numeric_handles(
+                symbolic,
+                numeric_ptr,
+                -1,
+                mock_free_symbolic,
+                mock_free_numeric,
+            )
+        }
+        .expect_err("non-ok numeric status must error");
+        assert!(matches!(
+            err,
+            crate::UmfpackError::NumericStatus { status: -1 }
+        ));
+        assert_eq!(FREE_NUMERIC_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(FREE_SYMBOLIC_CALLS.load(Ordering::SeqCst), 2);
+
+        // OK status with null numeric pointer must still release symbolic before returning NullHandle.
+        let err = unsafe {
+            super::finalize_numeric_handles(
+                symbolic,
+                ptr::null_mut(),
+                super::UMFPACK_OK,
+                mock_free_symbolic,
+                mock_free_numeric,
+            )
+        }
+        .expect_err("null numeric pointer must return NullHandle");
+        assert!(matches!(err, crate::UmfpackError::NullHandle));
+        assert_eq!(FREE_NUMERIC_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(FREE_SYMBOLIC_CALLS.load(Ordering::SeqCst), 3);
+
+        // OK status with non-null numeric pointer must keep both handles intact.
+        let ok = unsafe {
+            super::finalize_numeric_handles(
+                symbolic,
+                numeric_ptr,
+                super::UMFPACK_OK,
+                mock_free_symbolic,
+                mock_free_numeric,
+            )
+        }
+        .expect("ok status with non-null handle must succeed");
+        assert_eq!(ok.as_ptr(), numeric_ptr);
+        assert_eq!(FREE_NUMERIC_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(FREE_SYMBOLIC_CALLS.load(Ordering::SeqCst), 3);
+
+        // Symbolic warning with non-null handle must release symbolic too.
+        let err = unsafe {
+            super::finalize_symbolic_handle(
+                symbolic.as_ptr(),
+                super::UMFPACK_WARNING_SINGULAR,
+                mock_free_symbolic,
+            )
+        }
+        .expect_err("singular symbolic warning must error");
+        assert!(matches!(err, crate::UmfpackError::SingularMatrix));
+        assert_eq!(FREE_SYMBOLIC_CALLS.load(Ordering::SeqCst), 4);
     }
 }
