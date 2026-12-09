@@ -21,9 +21,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/tidas_process_semantics.rs
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: extended opt-in explicit defaultProvider hint resolution to respect BalanceSignMode (including controlled avoided-burden same-sign ports) while keeping explicit provider hints opt-in and multi-output co-product non-crediting unchanged."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: aligned net technosphere exchange merging to partition by explicit_provider only when opt-in allow_explicit_provider_hints is true so ignored hints never split net merges under default linking; explicit provider hints remain opt-in and multi-output co-product non-crediting is unchanged."
 related:
   - AGENTS.md
   - docs/provider-linking.md

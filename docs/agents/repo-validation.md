@@ -41,9 +41,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: added end-to-end directional biosphere/LCIA (`c01_`), net-merge/avoided-burden (`c02_`), active-snapshot isolation, fatal vs normal LCIA coverage gate, and calculation_contract fingerprint bump proofs."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: added targeted unit/E2E regression tests for small-amount/zero-row/overflow net-merge handling, opt-in explicit-provider BFS cancellation, calculation_fingerprint snapshot-reuse rejection, directional_lcia sub-epsilon biosphere retention, and pre-upload fatal LCIA coverage gating."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml

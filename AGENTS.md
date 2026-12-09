@@ -44,9 +44,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: implemented directional (flow_id, flow_version, exchangeDirection) biosphere B / LCIA C indexing, isolated global private.lca_active_snapshots from user/subset builds, separated fatal unsupported_direction/invalid LCIA coverage gaps from normal unmatched flows, added same-process net technosphere exchange merging and controlled avoided-burden negative exchange balancing, and bumped calculation_contract fingerprint to 86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5; repo ownership, branch policy, and external API boundaries remain unchanged."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: hardened C-01/C-02 snapshot_builder net technosphere merge (opposing-sign relative tolerance without 1.0 clamp, zero-row skip, fail-closed overflow, explicit_provider merge key gated on allow_explicit_provider_hints), enforced calculation_fingerprint in reusable_snapshot_policy_matches, aligned sub-epsilon biosphere retention with directional_lcia, and added fail-fast fatal LCIA coverage check before S3 uploads; repo ownership, branch policy, and external API boundaries remain unchanged."
 related:
   - .docpact/config.yaml
   - docs/agents/repo-validation.md

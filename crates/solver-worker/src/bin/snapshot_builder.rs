@@ -38,8 +38,8 @@ use solver_worker::calculation_evidence::{
     LciaUncharacterizedRecord, MISSING_FACTOR_SEMANTICS, PUBLIC_PLUS_OWNER_DRAFT_SCOPE,
     PublicOwnerDraftBuildRequest, RELEASE_METHOD_IDENTITIES, REPLAY_ARTIFACT_FORMAT,
     REPLAY_COVERAGE_SCHEMA_VERSION, ValidatedPublicOwnerDraftScope, canonical_json_bytes,
-    ensure_no_fatal_lcia_coverage_gaps, sha256_bytes, validate_calculation_evidence,
-    validate_public_owner_draft_build_request,
+    ensure_no_fatal_lcia_coverage_counts, ensure_no_fatal_lcia_coverage_gaps, sha256_bytes,
+    validate_calculation_evidence, validate_public_owner_draft_build_request,
 };
 use solver_worker::compiled_graph::{
     CompiledAllocationStats, CompiledBalanceResolution, CompiledBiosphereEdge,
@@ -492,17 +492,20 @@ struct TechnosphereNetMergeKey {
 }
 
 /// Merges non-reference technosphere exchanges sharing the same
-/// `(process_idx, flow_id, flow_version, direction, location, explicit_provider)` into one net
-/// exchange while preserving distinct directions (e.g., feedstock Input vs co-product Output),
-/// distinct locations/providers, and invalid-allocation diagnostics.
+/// `(process_idx, flow_id, flow_version, direction, location)` — plus `explicit_provider` when
+/// explicit provider hints are enabled — into one net exchange while preserving distinct
+/// directions (e.g., feedstock Input vs co-product Output), distinct locations/effective
+/// providers, and invalid-allocation diagnostics.
 fn merge_net_technosphere_exchanges(
     exchanges: &[ParsedExchange],
     flow_space_by_identity: Option<&HashMap<FlowLinkIdentity, CompiledFlowSpace>>,
-) -> Vec<ParsedExchange> {
+    allow_explicit_provider_hints: bool,
+) -> anyhow::Result<Vec<ParsedExchange>> {
     struct MergedSlot {
         exchange: ParsedExchange,
         max_abs_amount: f64,
-        merged_count: usize,
+        has_positive: bool,
+        has_negative: bool,
         preserve_unmerged: bool,
     }
 
@@ -522,7 +525,8 @@ fn merge_net_technosphere_exchanges(
             slots.push(MergedSlot {
                 exchange: exchange.clone(),
                 max_abs_amount: 0.0,
-                merged_count: 1,
+                has_positive: false,
+                has_negative: false,
                 preserve_unmerged: true,
             });
             continue;
@@ -530,8 +534,19 @@ fn merge_net_technosphere_exchanges(
         let Some(direction) = exchange.direction else {
             continue;
         };
-        let Some(amount) = exchange.amount.filter(|value| value.is_finite()) else {
+        let Some(amount) = exchange
+            .amount
+            .filter(|value| value.is_finite() && *value != 0.0)
+        else {
             continue;
+        };
+        let (explicit_provider, explicit_provider_malformed) = if allow_explicit_provider_hints {
+            (
+                exchange.explicit_provider.clone(),
+                exchange.explicit_provider_malformed,
+            )
+        } else {
+            (None, false)
         };
         let key = TechnosphereNetMergeKey {
             process_idx: exchange.process_idx,
@@ -539,41 +554,68 @@ fn merge_net_technosphere_exchanges(
             flow_version: exchange.flow_version.clone(),
             direction,
             location: exchange.location.clone(),
-            explicit_provider: exchange.explicit_provider.clone(),
-            explicit_provider_malformed: exchange.explicit_provider_malformed,
+            explicit_provider,
+            explicit_provider_malformed,
         };
         if let Some(&slot_idx) = slot_by_key.get(&key) {
             let slot = &mut slots[slot_idx];
-            let net_amount = slot.exchange.amount.unwrap_or(0.0) + amount;
-            slot.exchange.amount = net_amount.is_finite().then_some(net_amount);
+            let existing_amount = slot.exchange.amount.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing net technosphere amount during merge for process_idx={} flow_id={}",
+                    exchange.process_idx,
+                    exchange.flow_id
+                )
+            })?;
+            let net_amount = existing_amount + amount;
+            anyhow::ensure!(
+                net_amount.is_finite(),
+                "technosphere net exchange aggregation overflow for process_idx={} flow_id={}",
+                exchange.process_idx,
+                exchange.flow_id
+            );
+            slot.exchange.amount = Some(net_amount);
             if let (Some(existing_raw), Some(incoming_raw)) =
                 (slot.exchange.raw_amount, exchange.raw_amount)
             {
                 let net_raw = existing_raw + incoming_raw;
-                slot.exchange.raw_amount = net_raw.is_finite().then_some(net_raw);
+                anyhow::ensure!(
+                    net_raw.is_finite(),
+                    "technosphere net raw_amount overflow for process_idx={} flow_id={}",
+                    exchange.process_idx,
+                    exchange.flow_id
+                );
+                slot.exchange.raw_amount = Some(net_raw);
             }
             if let (Some(existing_signed), Some(incoming_signed)) = (
                 slot.exchange.signed_raw_coefficient,
                 exchange.signed_raw_coefficient,
             ) {
                 let net_signed = existing_signed + incoming_signed;
-                slot.exchange.signed_raw_coefficient = net_signed.is_finite().then_some(net_signed);
+                anyhow::ensure!(
+                    net_signed.is_finite(),
+                    "technosphere net signed_raw_coefficient overflow for process_idx={} flow_id={}",
+                    exchange.process_idx,
+                    exchange.flow_id
+                );
+                slot.exchange.signed_raw_coefficient = Some(net_signed);
             }
             slot.max_abs_amount = slot.max_abs_amount.max(amount.abs());
-            slot.merged_count += 1;
+            slot.has_positive |= amount > 0.0;
+            slot.has_negative |= amount < 0.0;
         } else {
             let slot_idx = slots.len();
             slot_by_key.insert(key, slot_idx);
             slots.push(MergedSlot {
                 exchange: exchange.clone(),
                 max_abs_amount: amount.abs(),
-                merged_count: 1,
+                has_positive: amount > 0.0,
+                has_negative: amount < 0.0,
                 preserve_unmerged: false,
             });
         }
     }
 
-    slots
+    Ok(slots
         .into_iter()
         .filter_map(|slot| {
             if slot.preserve_unmerged {
@@ -583,14 +625,15 @@ fn merge_net_technosphere_exchanges(
             if !net_amount.is_finite() || net_amount == 0.0 {
                 return None;
             }
-            if slot.merged_count > 1
-                && net_amount.abs() <= SIGNED_FLOW_CLOSURE_TOLERANCE * slot.max_abs_amount.max(1.0)
+            if slot.has_positive
+                && slot.has_negative
+                && net_amount.abs() <= SIGNED_FLOW_CLOSURE_TOLERANCE * slot.max_abs_amount
             {
                 return None;
             }
             Some(slot.exchange)
         })
-        .collect()
+        .collect())
 }
 
 /// Selects the controlled balance sign rule for a net non-reference technosphere exchange.
@@ -2528,6 +2571,12 @@ async fn run_snapshot_builder(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    ensure_versioned_lcia_coverage_ready(
+        versioned_scope.as_ref(),
+        built.lcia_factor_coverage.as_ref(),
+        &method,
+    )?;
+
     let encode_started = Instant::now();
     let encoded_source_closure = built
         .compiled_graph
@@ -2722,6 +2771,35 @@ async fn run_snapshot_builder(cli: Cli) -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+fn ensure_versioned_lcia_coverage_ready(
+    versioned_scope: Option<&ValidatedPublicOwnerDraftScope>,
+    coverage: Option<&LciaFactorCoverageBuild>,
+    method: &MethodSelection,
+) -> anyhow::Result<()> {
+    if versioned_scope.is_none() {
+        return Ok(());
+    }
+    if method.source_evidence.is_none() {
+        return Err(anyhow::anyhow!(
+            "versioned scope build is missing LCIA method source evidence"
+        ));
+    }
+    let coverage = coverage
+        .ok_or_else(|| anyhow::anyhow!("versioned scope build is missing LCIA factor coverage"))?;
+    let gap_count = coverage
+        .counts
+        .unmatched
+        .checked_add(coverage.counts.invalid)
+        .and_then(|count| count.checked_add(coverage.counts.unsupported_direction))
+        .ok_or_else(|| anyhow::anyhow!("LCIA factor coverage count overflow"))?;
+    if gap_count != coverage.record_count {
+        return Err(anyhow::anyhow!(
+            "LCIA gap count differs from uncharacterized record count"
+        ));
+    }
+    ensure_no_fatal_lcia_coverage_counts(&coverage.counts)
 }
 
 fn attach_versioned_calculation_evidence(
@@ -3932,6 +4010,10 @@ fn reusable_snapshot_policy_matches(
     decoded: &DecodedSnapshotArtifact,
 ) -> bool {
     decoded.config.is_numerical_policy_current()
+        && solver_worker::calculation_contract::ensure_current(
+            decoded.config.calculation_fingerprint.as_deref(),
+        )
+        .is_ok()
         && decoded.config.is_allocation_semantics_current()
         && ProviderRule::parse(&decoded.config.provider_rule)
             .is_ok_and(|rule| decoded.config.provider_lineage_policy == rule.lineage_policy())
@@ -5298,8 +5380,11 @@ fn compile_signed_flow_balances_with_source_types(
     allow_explicit_provider_hints: bool,
 ) -> anyhow::Result<CompiledBalanceBatch> {
     let mut batch = CompiledBalanceBatch::default();
-    let merged_exchanges =
-        merge_net_technosphere_exchanges(exchanges, Some(flow_space_by_identity));
+    let merged_exchanges = merge_net_technosphere_exchanges(
+        exchanges,
+        Some(flow_space_by_identity),
+        allow_explicit_provider_hints,
+    )?;
     for exchange in &merged_exchanges {
         let Some(residual_coefficient) = nonzero_residual_coefficient(exchange) else {
             continue;
@@ -5909,7 +5994,7 @@ async fn compile_scope_graph_from_source(
             && let Some(amount) = exchange.amount
         {
             let value = biosphere_gross_value(amount);
-            if retain_sparse_value(value, versioned_scope.is_some()) {
+            if retain_sparse_value(value, directional_lcia) {
                 let process_partition =
                     compiled_process_for_idx(&compiled_processes, exchange.process_idx)
                         .ok_or_else(|| {
@@ -8109,7 +8194,8 @@ fn resolve_process_selection_with_options(
         residual_exchanges_by_idx.push(merge_net_technosphere_exchanges(
             &exchanges,
             flow_space_by_identity,
-        ));
+            allow_explicit_provider_hints,
+        )?);
     }
 
     for ports in reference_port_map.values_mut() {
@@ -13949,6 +14035,22 @@ mod tests {
             ),
             "an unmarked ordinary snapshot must not be reused as new compute evidence"
         );
+
+        // Pre-C-01/C-02 artifact carrying the current numerical_policy_version but missing or
+        // retired calculation_fingerprint must not be reused even when decodable.
+        for stale_fingerprint in [
+            None,
+            Some("6eeab56848fd76adc35c821825c3a0706cd5a854841f511ff50d6029ff12de36".to_owned()),
+        ] {
+            let mut retired_contract = fresh_ordinary.clone();
+            retired_contract.calculation_fingerprint = stale_fingerprint;
+            let retired_decoded = super::decode_snapshot_artifact(&encode(&retired_contract).bytes)
+                .expect("retired contract artifact stays decodable");
+            assert!(
+                !reusable_snapshot_policy_matches(&candidate(artifact_format), &retired_decoded),
+                "a snapshot with missing or retired calculation_fingerprint must not be reused"
+            );
+        }
 
         // Fresh closure-bound artifact: both the global marker and its own binding contract match.
         let mut current_config = fresh_ordinary.clone();
@@ -21797,6 +21899,459 @@ mod tests {
                 .blockers
                 .iter()
                 .any(|blocker| blocker.code == "singular_risk_medium")
+        );
+    }
+
+    #[test]
+    fn merge_net_technosphere_exchanges_preserves_small_amounts_ignores_zeroes_and_rejects_overflow()
+     {
+        let flow_id = Uuid::from_u128(0xC02_A001);
+        let provider_a = Uuid::from_u128(0xC02_A101);
+        let provider_b = Uuid::from_u128(0xC02_A102);
+        let make_exchange = |internal_id: i32,
+                             amount: f64,
+                             explicit_provider: Option<Uuid>|
+         -> super::ParsedExchange {
+            super::ParsedExchange {
+                process_idx: 0,
+                internal_id: Some(internal_id.to_string()),
+                exchange_id: format!("ex-{internal_id}"),
+                flow_id,
+                flow_version: "01.00.000".to_owned(),
+                direction: Some(ExchangeDirection::Input),
+                direction_label: "Input".to_owned(),
+                location: Some("CN".to_owned()),
+                amount: Some(amount),
+                raw_amount: Some(amount),
+                signed_raw_coefficient: Some(-amount),
+                is_reference_exchange: false,
+                allocation_state: super::AllocationFractionState::Missing,
+                allocation_fraction: 1.0,
+                allocation_target_internal_id: String::new(),
+                explicit_provider: explicit_provider.map(|process_id| {
+                    super::ExplicitProviderHint {
+                        process_id,
+                        process_version: Some("01.00.000".to_owned()),
+                    }
+                }),
+                explicit_provider_malformed: false,
+            }
+        };
+
+        // 1. Same-sign small merged exchanges (<= 1e-12) and partial small cancellation MUST NOT
+        // be dropped by an absolute 1e-12 clamp.
+        let same_sign_pos = super::merge_net_technosphere_exchanges(
+            &[make_exchange(1, 4e-13, None), make_exchange(2, 4e-13, None)],
+            None,
+            false,
+        )
+        .expect("merge small positive exchanges");
+        assert_eq!(same_sign_pos.len(), 1);
+        assert!((same_sign_pos[0].amount.unwrap() - 8e-13).abs() < 1e-24);
+
+        let same_sign_neg = super::merge_net_technosphere_exchanges(
+            &[
+                make_exchange(1, -4e-13, None),
+                make_exchange(2, -4e-13, None),
+            ],
+            None,
+            false,
+        )
+        .expect("merge small negative exchanges");
+        assert_eq!(same_sign_neg.len(), 1);
+        assert!((same_sign_neg[0].amount.unwrap() + 8e-13).abs() < 1e-24);
+
+        let partial_small_cancel = super::merge_net_technosphere_exchanges(
+            &[
+                make_exchange(1, 4e-13, None),
+                make_exchange(2, -1e-13, None),
+            ],
+            None,
+            false,
+        )
+        .expect("merge partial small cancellation");
+        assert_eq!(partial_small_cancel.len(), 1);
+        assert!((partial_small_cancel[0].amount.unwrap() - 3e-13).abs() < 1e-24);
+
+        // 2. True opposing-sign floating-point dust cancels cleanly.
+        let fp_dust = super::merge_net_technosphere_exchanges(
+            &[
+                make_exchange(1, 0.1, None),
+                make_exchange(2, 0.2, None),
+                make_exchange(3, -0.3, None),
+            ],
+            None,
+            false,
+        )
+        .expect("cancel fp dust");
+        assert!(fp_dust.is_empty());
+
+        // 3. Leading zero-amount row must not hijack internal_id or trigger cancellation logic.
+        let with_leading_zero = super::merge_net_technosphere_exchanges(
+            &[make_exchange(10, 0.0, None), make_exchange(11, 5e-13, None)],
+            None,
+            false,
+        )
+        .expect("ignore leading zero row");
+        assert_eq!(with_leading_zero.len(), 1);
+        assert_eq!(with_leading_zero[0].internal_id.as_deref(), Some("11"));
+        assert!((with_leading_zero[0].amount.unwrap() - 5e-13).abs() < 1e-24);
+
+        // 4. Overflow fails closed instead of silently clearing and letting a later row overwrite.
+        let overflow_err = super::merge_net_technosphere_exchanges(
+            &[
+                make_exchange(1, 1e308, None),
+                make_exchange(2, 1e308, None),
+                make_exchange(3, 5.0, None),
+            ],
+            None,
+            false,
+        )
+        .expect_err("overflow must fail closed");
+        assert!(
+            overflow_err
+                .to_string()
+                .contains("technosphere net exchange aggregation overflow"),
+            "{overflow_err}"
+        );
+
+        // 5. Explicit provider hints partition net merges ONLY when hints are enabled.
+        let mixed_hints = [
+            make_exchange(1, 10.0, Some(provider_a)),
+            make_exchange(2, -10.0, None),
+        ];
+        let hints_disabled = super::merge_net_technosphere_exchanges(&mixed_hints, None, false)
+            .expect("hints disabled merges across ignored hints");
+        assert!(hints_disabled.is_empty());
+
+        let hints_enabled = super::merge_net_technosphere_exchanges(&mixed_hints, None, true)
+            .expect("hints enabled keeps distinct explicit providers separate");
+        assert_eq!(hints_enabled.len(), 2);
+
+        let distinct_hints = [
+            make_exchange(1, 1.77, Some(provider_a)),
+            make_exchange(2, -3.57, Some(provider_b)),
+        ];
+        let distinct_disabled =
+            super::merge_net_technosphere_exchanges(&distinct_hints, None, false)
+                .expect("hints disabled merges across distinct hints");
+        assert_eq!(distinct_disabled.len(), 1);
+        assert!((distinct_disabled[0].amount.unwrap() + 1.80).abs() < 1e-12);
+    }
+
+    #[test]
+    fn request_root_bfs_cancels_offsetting_exchanges_across_ignored_explicit_provider_hints() {
+        let elec_flow = Uuid::from_u128(0xC02_B001);
+        let root_flow = Uuid::from_u128(0xC02_B002);
+        let provider_id = Uuid::from_u128(0xC02_B101);
+        let root_id = Uuid::from_u128(0xC02_B102);
+
+        let p_provider = test_process_row(
+            provider_id,
+            "elec-provider",
+            "0",
+            &[test_exchange_json(
+                "0",
+                "Output",
+                elec_flow,
+                "01.00.000",
+                1.0,
+            )],
+        );
+        let mut hinted_input = test_exchange_json("1", "Input", elec_flow, "01.00.000", 10.0);
+        hinted_input["common:other"] = json!({
+            "tiangong:defaultProvider": {
+                "@type": "process data set",
+                "@refObjectId": provider_id.to_string(),
+                "@version": "01.00.000"
+            }
+        });
+        let p_root = test_process_row(
+            root_id,
+            "cancel-across-ignored-hint",
+            "0",
+            &[
+                test_exchange_json("0", "Output", root_flow, "01.00.000", 1.0),
+                hinted_input,
+                test_exchange_json("2", "Input", elec_flow, "01.00.000", -10.0),
+            ],
+        );
+
+        let flows = vec![
+            test_flow_row(elec_flow, "01.00.000", "Product flow"),
+            test_flow_row(root_flow, "01.00.000", "Product flow"),
+        ];
+        let mut resolved_flow_meta = super::ResolvedFlowMetadata::default();
+        let mut flow_spaces = HashMap::new();
+        for row in flows {
+            let identity = super::flow_link_identity_from_parts(row.id, &row.version);
+            let source_type = super::classify_source_flow_type(&row.json);
+            flow_spaces.insert(
+                identity.clone(),
+                super::flow_space_for_source_type(source_type),
+            );
+            resolved_flow_meta.by_identity.insert(identity, row);
+        }
+
+        // Hints disabled (default): +10 (with ignored hint) and -10 (no hint) cancel to 0, so BFS
+        // does not pull in elec-provider.
+        let bfs_disabled = super::resolve_process_selection_with_options(
+            vec![p_provider.clone(), p_root.clone()],
+            false,
+            &[100],
+            None,
+            &[RequestRootProcess::new(root_id, "01.00.000".to_owned())],
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+            Some(&resolved_flow_meta),
+            &super::ProviderLineageIndex::default(),
+            false,
+        )
+        .expect("bfs with hints disabled");
+        let ids_disabled = bfs_disabled
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids_disabled, BTreeSet::from([root_id]));
+
+        // Hints enabled: +10 (pinned to provider_id) and -10 (unpinned) stay distinct, so BFS
+        // pulls in elec-provider.
+        let bfs_enabled = super::resolve_process_selection_with_options(
+            vec![p_provider, p_root],
+            false,
+            &[100],
+            None,
+            &[RequestRootProcess::new(root_id, "01.00.000".to_owned())],
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+            Some(&resolved_flow_meta),
+            &super::ProviderLineageIndex::default(),
+            true,
+        )
+        .expect("bfs with hints enabled");
+        let ids_enabled = bfs_enabled
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids_enabled, BTreeSet::from([root_id, provider_id]));
+    }
+
+    #[tokio::test]
+    async fn c01_compile_scope_graph_retains_sub_epsilon_biosphere_when_directional_lcia_enabled() {
+        let prod_flow = Uuid::from_u128(0xC01_B001);
+        let trace_dioxin = Uuid::from_u128(0xC01_B002);
+        let method_id = Uuid::from_u128(0xC01_B101);
+        let proc_id = Uuid::from_u128(0xC01_B201);
+
+        let p0 = test_process_row(
+            proc_id,
+            "trace-biosphere-process",
+            "0",
+            &[
+                test_exchange_json("0", "Output", prod_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", trace_dioxin, "03.00.004", 1e-20),
+            ],
+        );
+        let impact_sets = vec![ImpactFactorSet {
+            impact_id: method_id,
+            method_version: "01.00.000".to_owned(),
+            artifact_locator_id: method_id,
+            impact_key: format!("method:{method_id}"),
+            impact_name: "Human toxicity".to_owned(),
+            unit: "CTUh".to_owned(),
+            factors_by_flow_direction: HashMap::from([(
+                (
+                    trace_dioxin,
+                    "03.00.004".to_owned(),
+                    ExchangeDirection::Output,
+                ),
+                1e12,
+            )]),
+        }];
+        let sources = super::provider_impact::FrozenSources::from_flows_and_methods(
+            vec![
+                test_flow_row(prod_flow, "01.00.000", "Product flow"),
+                test_flow_row(trace_dioxin, "03.00.004", "Elementary flow"),
+            ],
+            &impact_sets,
+        );
+        let method = MethodSelection {
+            has_lcia: true,
+            method_id: None,
+            method_version: None,
+            method_count: 1,
+            factor_count: 1,
+            source_evidence: None,
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+
+        let compiled = super::compile_scope_graph_from_source(
+            super::SnapshotSourceReader::Frozen(&sources),
+            vec![p0],
+            None,
+            None,
+            ProviderRule::SplitByProcessVolume,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+            &impact_sets,
+            &super::ProviderLineageIndex::default(),
+            super::ArtifactPurpose::CalculationBundle,
+            true,
+        )
+        .await
+        .expect("compile trace biosphere with directional_lcia=true and versioned_scope=None");
+        assert_eq!(compiled.graph.biosphere_edges.len(), 1);
+        assert_eq!(compiled.graph.biosphere_edges[0].amount, 1e-20);
+
+        let built = super::assemble_sparse_payload_with_selection(
+            Uuid::new_v4(),
+            &method,
+            &test_snapshot_build_config("tidas-reference-allocation-v5"),
+            &compiled.graph,
+            0.999_999,
+            1e-12,
+            true,
+            &impact_sets,
+            &compiled.lcia_exchange_observations,
+            true,
+            &compiled.active_lcia_factors,
+            super::matrix_readiness_policy(
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                true,
+            ),
+        )
+        .expect("assemble trace biosphere payload");
+        assert_eq!(built.data.biosphere_entries.len(), 1);
+        assert_eq!(built.data.biosphere_entries[0].value, 1e-20);
+        assert_eq!(built.data.characterization_factors.len(), 1);
+        assert_eq!(built.data.characterization_factors[0].value, 1e12);
+
+        let exact_service =
+            solver_core::SolverService::with_exact_zero_policy(16 * 1024 * 1024, 8.0);
+        exact_service
+            .prepare(&built.data, solver_core::NumericOptions::default())
+            .expect("prepare exact-zero solver");
+        let solved = exact_service
+            .solve_one(
+                built.data.model_version,
+                solver_core::NumericOptions::default(),
+                &[1.0],
+                solver_core::SolveOptions {
+                    return_x: true,
+                    return_g: true,
+                    return_h: true,
+                },
+            )
+            .expect("solve exact-zero trace impact");
+        let h0 = solved.h.expect("impact vector");
+        assert!((h0[0] - 1e-8).abs() < 1e-15, "expected 1e-8, got {}", h0[0]);
+    }
+
+    #[test]
+    fn versioned_lcia_coverage_pre_upload_gate_rejects_fatal_gaps_and_allows_unmatched() {
+        let actor = Uuid::new_v4();
+        let manifest = solver_worker::calculation_evidence::expected_scope_manifest(actor);
+        let scope_hash =
+            solver_worker::calculation_evidence::canonical_json_sha256(&manifest).unwrap();
+        let validated_scope = ValidatedPublicOwnerDraftScope {
+            actor_user_id: actor,
+            include_user_unassigned_only: false,
+            include_user_review_free_only: false,
+            scope_manifest: manifest,
+            scope_manifest_sha256: scope_hash,
+            lcia_method_factor_source:
+                solver_worker::calculation_evidence::method_factor_source_contract_fixture(),
+            lcia_factor_coverage_contract:
+                solver_worker::calculation_evidence::expected_factor_coverage_contract(),
+        };
+        let source_evidence = solver_worker::calculation_evidence::LcaMethodFactorSourceSnapshot {
+            schema_version:
+                solver_worker::calculation_evidence::METHOD_SOURCE_SNAPSHOT_SCHEMA_VERSION
+                    .to_owned(),
+            source_kind: "static_cache_bundle".to_owned(),
+            bundle_manifest_path:
+                solver_worker::calculation_evidence::STATIC_CACHE_BUNDLE_MANIFEST_PATH.to_owned(),
+            bundle_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_BUNDLE_MANIFEST_SHA256.to_owned(),
+            bundle_version: solver_worker::calculation_evidence::RELEASE_BUNDLE_VERSION.to_owned(),
+            source_snapshot_sha256:
+                solver_worker::calculation_evidence::RELEASE_SOURCE_SNAPSHOT_SHA256.to_owned(),
+            method_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_METHOD_MANIFEST_SHA256.to_owned(),
+            factor_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_FACTOR_MANIFEST_SHA256.to_owned(),
+            method_identity_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_METHOD_IDENTITY_MANIFEST_SHA256
+                    .to_owned(),
+            method_count: solver_worker::calculation_evidence::RELEASE_METHOD_COUNT,
+        };
+        let method_with_source = MethodSelection {
+            has_lcia: true,
+            method_id: None,
+            method_version: None,
+            method_count: 1,
+            factor_count: 1,
+            source_evidence: Some(source_evidence),
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+        let make_coverage = |unmatched: u64, unsupported_direction: u64, invalid: u64| {
+            super::LciaFactorCoverageBuild {
+                counts: solver_worker::calculation_evidence::LciaFactorCoverageCounts {
+                    matched: 5,
+                    unmatched,
+                    unsupported_direction,
+                    invalid,
+                },
+                by_method: Vec::new(),
+                observations: Vec::new(),
+                record_count: unmatched + unsupported_direction + invalid,
+            }
+        };
+
+        // Non-versioned build bypasses versioned gate.
+        super::ensure_versioned_lcia_coverage_ready(None, None, &method_with_source)
+            .expect("non-versioned build skips versioned pre-upload gate");
+
+        // Normal unmatched > 0 passes pre-upload gate.
+        super::ensure_versioned_lcia_coverage_ready(
+            Some(&validated_scope),
+            Some(&make_coverage(4, 0, 0)),
+            &method_with_source,
+        )
+        .expect("normal unmatched > 0 must pass pre-upload gate");
+
+        // Fatal unsupported_direction > 0 fails fast before S3 upload.
+        let dir_err = super::ensure_versioned_lcia_coverage_ready(
+            Some(&validated_scope),
+            Some(&make_coverage(0, 2, 0)),
+            &method_with_source,
+        )
+        .expect_err("unsupported_direction must fail fast before upload");
+        assert!(
+            dir_err
+                .to_string()
+                .contains("lcia_factor_coverage_unsupported_direction"),
+            "{dir_err}"
+        );
+
+        // Fatal invalid > 0 fails fast before S3 upload.
+        let inv_err = super::ensure_versioned_lcia_coverage_ready(
+            Some(&validated_scope),
+            Some(&make_coverage(0, 0, 1)),
+            &method_with_source,
+        )
+        .expect_err("invalid amount must fail fast before upload");
+        assert!(
+            inv_err
+                .to_string()
+                .contains("lcia_factor_coverage_invalid_amount"),
+            "{inv_err}"
         );
     }
 }

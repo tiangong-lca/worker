@@ -24,9 +24,9 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: added additive lcia_factor_coverage input on MatrixReadinessInput, fatal LCIA coverage blockers (lcia_factor_coverage_unsupported_direction, lcia_factor_coverage_invalid_amount), normal unmatched Info finding (lcia_factor_coverage_unmatched), directional CompiledFlow axis, and avoided-burden candidate eligibility labels."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: reviewed pre-upload fatal LCIA coverage gating, calculation_fingerprint snapshot-reuse verification, directional_lcia sub-epsilon biosphere retention, and net-merge edge hardening; readiness report schema, blockers, findings, and next_action semantics remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

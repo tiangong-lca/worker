@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: added same-process/same-flow/direction/location/provider net technosphere exchange merging and controlled avoided-burden balancing (BalanceSignMode::AvoidedBurdenSameSign for negative Product Input and negative Waste Output) while keeping positive co-product Outputs strictly opposite-sign only and preserving QRef/singular/self-loop safeguards."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: hardened net technosphere exchange merge to use pure relative opposing-sign cancellation tolerance (preserving small same-sign sums), skip zero-amount rows, fail closed on overflow, and partition by explicit_provider only when explicit provider hints are enabled."
 related:
   - docs/provider-linking.en.md
   - docs/rfc-explicit-provider-and-multi-output.md
@@ -63,7 +63,7 @@ c_r = raw_coefficient * reference_scale * selected_allocation_fraction
 c_i = sign(raw_reference_coefficient)
 ```
 
-Flow 类型决定后续处理。产品流与废物流中，同一过程内共享相同 `(flow_id, flow_version, direction, location, explicit_provider)` 的非参考交换先按净量合并（多行净和在闭合容差内抵消为零时直接消除，不产生多余边或未闭合项；不同方向如原料 Input 与副产品 Output 不合并），非零净量形成待平衡量 `c_r`；基本流按 `(flow_id, flow_version, exchangeDirection)` 写入环境清单矩阵 `B`；其他流仅保留报告记录。显式或稀疏的零分配不扩大请求根的依赖集合，不计入匹配统计，也不写入 `A` 或 `B`。分配字段和历史格式见[产品分配与历史格式](#产品分配与历史格式)。
+Flow 类型决定后续处理。产品流与废物流中，同一过程内共享相同 `(flow_id, flow_version, direction, location)`（仅在显式供应者提示启用时再包含 `explicit_provider`）的非参考非零交换先按净量合并（正负行对冲净和在相对闭合容差 `SIGNED_FLOW_CLOSURE_TOLERANCE * max_abs_amount` 内抵消为零时直接消除，不产生多余边或未闭合项；同号小额合并保留、浮点溢出 fail closed、不同方向如原料 Input 与副产品 Output 不合并），非零净量形成待平衡量 `c_r`；基本流按 `(flow_id, flow_version, exchangeDirection)` 写入环境清单矩阵 `B`；其他流仅保留报告记录。显式或稀疏的零分配不扩大请求根的依赖集合，不计入匹配统计，也不写入 `A` 或 `B`。分配字段和历史格式见[产品分配与历史格式](#产品分配与历史格式)。
 
 ## 查找合格的参考交换
 
