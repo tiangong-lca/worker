@@ -21,9 +21,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/tidas_process_semantics.rs
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
-lastReviewedNote: "Worker #401: authored cross-repo RFC documenting USLCI motivation, opt-in Worker primitives, and cross-repository rollout prerequisites."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: extended opt-in explicit defaultProvider hint resolution to respect BalanceSignMode (including controlled avoided-burden same-sign ports) while keeping explicit provider hints opt-in and multi-output co-product non-crediting unchanged."
 related:
   - AGENTS.md
   - docs/provider-linking.md

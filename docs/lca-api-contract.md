@@ -25,9 +25,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 internal cleanup removing unused dashmap, unreachable retired pgmq/lca_jobs/lca_package_jobs code, and duplicate result_query v1/v2 pagination/cursor logic; job payloads, wire formats, signed-cursor bindings, and HTTP contracts remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: documented directional (flow_id, flow_version, exchangeDirection) biosphere B/LCIA C indexing, global lca_active_snapshots isolation from user/subset builds, fatal vs normal LCIA coverage gate separation, and calculation contract bump to 86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5."
 related:
   - AGENTS.md
   - .docpact/config.yaml
@@ -71,7 +71,9 @@ ownership to consumers.
 ## 1. 范围与原则
 
 - 数值核心固定为 `M = I - A`，只解 `M x = y`。
-- `snapshot_builder` 对 elementary flow 的 `B` 采用 `gross` 口径（`Input/Output` 均按原始 `amount` 入模，不做方向符号翻转）。
+- `snapshot_builder` 对 elementary flow 的 `B` 采用 `gross` 口径（`Input/Output` 均按原始 `amount` 入模，不做方向符号翻转），并以 `(flow_id, flow_version, exchangeDirection)` 对齐 `B` 行轴与 `C` 列轴（`biosphere_axis_policy = flow-version-direction-v1`），避免不同方向基本流错误特征化或双向流整列清零。
+- 版本化计算证据与求解门禁区分致命 LCIA 覆盖缺陷（`unsupported_direction > 0` -> `lcia_factor_coverage_unsupported_direction`、`invalid > 0` -> `lcia_factor_coverage_invalid_amount`，fail closed）与正常无特征化因子流（`unmatched > 0` 且前述两项为 0，保持放行），同时保持 `lcia.method_factor_coverage.contract.v3` 线协议兼容。
+- `lca_active_snapshots` 仅由全局、无用户限定（`include_user_id IS NULL`）、无命名 `data_scope` 且无 `request_roots` 子集的快照构建更新；单用户 `public_plus_owner_draft` 或子集构建不得覆盖全局 `full_library` 指针。
 - 计算与 AI 入口都是异步任务；统一队列路径分别使用 `private.worker_jobs(worker_queue=solver)` 与 `private.worker_jobs(worker_queue=ai)`。旧 `lca_jobs` + `pgmq` lifecycle 已退役并 fail closed。前端不直连队列。
 - worker 连接池可通过 `DB_MAX_CONNECTIONS`、`DB_MIN_CONNECTIONS` 和 `DB_ACQUIRE_TIMEOUT_SECONDS` 调整；默认采用 `max_connections = 8`、`min_connections = 1`、`acquire_timeout = 30s`、`idle_timeout = 5min` 与 `max_lifetime = 30min`，以保证长时求解与 artifact 落盘阶段有稳定连接窗口。
 - 主路径读取 `private.lca_snapshot_artifacts`（artifact-only）；artifact 缺失或不可读时 fail closed。

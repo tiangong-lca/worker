@@ -316,6 +316,7 @@ async fn execute_diagnostic(
         coverage: artifact.coverage,
         payload: artifact.payload,
         compiled_graph,
+        lcia_factor_coverage: None,
         policy: MatrixReadinessPolicy {
             require_lcia_factors: false,
             ..MatrixReadinessPolicy::default()

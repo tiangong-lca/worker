@@ -577,6 +577,10 @@ pub struct SnapshotReleaseEvidence {
     /// Absent in historical UUID-only coverage; only explicit replay uses that legacy lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lcia_selection_policy: Option<String>,
+    /// Absent in historical undirected biosphere snapshots; explicit replay preserves legacy
+    /// `unique_supported_direction_by_flow` semantics only when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biosphere_axis_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lcia_coverage_inputs: Option<Vec<crate::calculation_evidence::LciaExchangeObservation>>,
     pub processes: Vec<compiled_graph::CompiledReleaseProcess>,
@@ -592,6 +596,7 @@ pub struct SnapshotReleaseEvidence {
 #[serde(rename_all = "camelCase")]
 struct SnapshotReleaseEvidenceRef<'a> {
     lcia_selection_policy: &'static str,
+    biosphere_axis_policy: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     lcia_coverage_inputs: Option<&'a [crate::calculation_evidence::LciaExchangeObservation]>,
     processes: &'a [compiled_graph::CompiledReleaseProcess],
@@ -912,6 +917,7 @@ pub fn encode_snapshot_release_evidence_with_lcia_inputs(
             snapshot_id,
             release_evidence: SnapshotReleaseEvidenceRef {
                 lcia_selection_policy: crate::lcia_nonregional::POLICY,
+                biosphere_axis_policy: crate::calculation_contract::BIOSPHERE_AXIS_POLICY,
                 lcia_coverage_inputs,
                 processes: &release_evidence.processes,
                 inventory_exchanges: &release_evidence.inventory_exchanges,
@@ -1286,6 +1292,7 @@ mod tests {
                 flow_idx: 0,
                 flow_id: product_flow_id,
                 flow_version: "01.00.000".to_owned(),
+                direction: None,
                 kind: CompiledFlowKind::Product,
                 space: crate::compiled_graph::CompiledFlowSpace::Technosphere,
                 source_type: crate::compiled_graph::CompiledSourceFlowType::Product,

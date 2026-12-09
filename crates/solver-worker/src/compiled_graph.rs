@@ -90,6 +90,8 @@ pub struct CompiledFlow {
     pub flow_id: Uuid,
     #[serde(default)]
     pub flow_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<CompiledExchangeDirection>,
     pub kind: CompiledFlowKind,
     #[serde(default)]
     pub space: CompiledFlowSpace,
@@ -156,6 +158,8 @@ pub enum CompiledProviderCandidateEligibility {
     RejectedNonReferenceOutput,
     AcceptedOppositeSignReference,
     RejectedSameSignReference,
+    AcceptedAvoidedBurdenReference,
+    RejectedOppositeSignAvoidedBurdenReference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -660,6 +664,33 @@ mod tests {
         assert_eq!(
             rejected,
             CompiledProviderCandidateEligibility::RejectedNonReferenceOutput
+        );
+    }
+
+    #[test]
+    fn compiled_flow_direction_is_additive_and_round_trips() {
+        let legacy_flow: super::CompiledFlow = serde_json::from_value(json!({
+            "flow_idx": 0,
+            "flow_id": uuid::Uuid::nil(),
+            "flow_version": "01.00.000",
+            "kind": "elementary",
+            "space": "biosphere",
+            "source_type": "elementary"
+        }))
+        .expect("parse legacy compiled flow without direction");
+        assert_eq!(legacy_flow.direction, None);
+
+        let directional_flow = super::CompiledFlow {
+            direction: Some(super::CompiledExchangeDirection::Output),
+            ..legacy_flow
+        };
+        let encoded = serde_json::to_value(&directional_flow).expect("serialize directional flow");
+        assert_eq!(encoded["direction"], json!("Output"));
+        let decoded: super::CompiledFlow =
+            serde_json::from_value(encoded).expect("deserialize directional flow");
+        assert_eq!(
+            decoded.direction,
+            Some(super::CompiledExchangeDirection::Output)
         );
     }
 }

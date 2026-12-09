@@ -24,9 +24,9 @@ checkPaths:
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
-lastReviewedNote: "Worker #401: reviewed additive explicit_provider resolution/failure diagnostic labels in readiness.rs; default signed-flow-balance-v1 readiness schema, blockers, findings, and next_action semantics remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: added additive lcia_factor_coverage input on MatrixReadinessInput, fatal LCIA coverage blockers (lcia_factor_coverage_unsupported_direction, lcia_factor_coverage_invalid_amount), normal unmatched Info finding (lcia_factor_coverage_unmatched), directional CompiledFlow axis, and avoided-burden candidate eligibility labels."
 related:
   - AGENTS.md
   - .docpact/config.yaml
@@ -60,7 +60,8 @@ Provider-link 的运行时决策顺序由 `docs/provider-linking.md` 维护。�
 - `config` 的 `lcia_selection_policy` / `lcia_defaults_sha256` 记录非区域化默认因子选择；缺少地区或某类别未覆盖全部 Flow 不新增 blocker、finding 或报告字段。
 - `coverage`: `snapshot_coverage.v3` report，同时提供中性 `residual_edges_total` / `a_balance_edges_written` 和 legacy input/provider 兼容计数。
 - `payload`: `ModelSparseData` sparse payload。
-- `compiled_graph`（可选）：fresh build 时包含以 `(Flow UUID, resolved version)` 标识的 flow axis、`reference_ports`、`balance_resolutions`、`unresolved_balances`，以及兼容的 provider decision projection。没有该字段时仍可验证 coverage/compute，但逐边解释证据会为空。
+- `compiled_graph`（可选）：fresh build 时包含以 `(Flow UUID, resolved version)` 标识的技术/报告流以及以 `(Flow UUID, resolved version, exchangeDirection)` 标识的基本流（additive `CompiledFlow.direction`）、`reference_ports`、`balance_resolutions`、`unresolved_balances`，以及兼容的 provider decision projection（含受控避免负荷候选标记 `accepted_avoided_burden_reference` / `rejected_opposite_sign_avoided_burden_reference`）。没有该字段时仍可验证 coverage/compute，但逐边解释证据会为空。
+- `lcia_factor_coverage`（可选 additive `LciaFactorCoverageCounts`）：fresh build 启用 LCIA 且存在基本流观测时传入，用于区分致命覆盖缺陷（`unsupported_direction > 0`、`invalid > 0`）与正常无特征化因子基本流（`unmatched > 0`）。
 - `policy`: provider write percentage、unmatched / unresolved provider 容忍度、singular risk、LCIA factor、factorization 和 negative LCIA anomaly 策略。
 
 ## 输出
@@ -96,6 +97,8 @@ Provider-link 的运行时决策顺序由 `docs/provider-linking.md` 维护。�
 | `singular_risk_high` | singular risk 为 `high`，且 `allow_high_singular_risk = false` | 修复矩阵结构或人工确认风险 | 是，设置 `allow_high_singular_risk` |
 | `singular_risk_medium` | generic readiness 中 singular risk 为 `medium`，且 `allow_medium_singular_risk = false` | 复核矩阵结构或人工确认风险 | 是，设置 `allow_medium_singular_risk`；证书级 Scope Closure 固定转为 warning |
 | `lcia_factors_missing` | `require_lcia_factors = true` 且 `coverage.matrix_scale.c_nnz = 0` | 补齐 LCIA factors 后重跑 | 是，设置 `require_lcia_factors = false` |
+| `lcia_factor_coverage_unsupported_direction` | `lcia_factor_coverage.unsupported_direction > 0`（存在缺失或非法方向的基本流交换） | 修复基本流 `exchangeDirection` 后重跑 | 否 |
+| `lcia_factor_coverage_invalid_amount` | `lcia_factor_coverage.invalid > 0`（存在非有限或非法数量的基本流交换） | 修复基本流数量后重跑 | 否 |
 | `factorization_not_ready` | `SolverService.prepare` 失败，包含结构校验或 UMFPACK factorization 失败 | 修复 compute stability 后重跑 | 否 |
 | `sample_unit_solve_failed` | sample unit demand solve 对某个 process index 失败 | 修复 compute stability 后重跑 | 否 |
 | `compute_non_finite_values` | sample solve 的 `x` / `g` / `h` 中存在 NaN 或 Infinity | 修复 compute stability 后重跑 | 否 |
@@ -116,6 +119,7 @@ Provider-link 的运行时决策顺序由 `docs/provider-linking.md` 维护。�
 | `singular_risk_medium` | `warning` | policy 显式允许 medium singular risk；证书级 Scope Closure 固定采用该策略并保留对角线风险计数 |
 | `singular_risk_observed` | `info` | singular risk level 不是 `low` / `medium` / `high` 中的已知值 |
 | `biosphere_entries_missing` | `warning` | `coverage.matrix_scale.b_nnz = 0`，结果可能缺少环境流信息 |
+| `lcia_factor_coverage_unmatched` | `info` | `lcia_factor_coverage.unmatched > 0` 且 `unsupported_direction == 0`、`invalid == 0`；正常无特征化因子基本流（如 `N2`）仅记入证据，不阻断 `publish_ready` |
 | `matrix_validation_warning` | `warning` | factorization matrix validation 返回 near-singular warning |
 | `negative_lcia_values` | `info` / `warning` | 出现 negative LCIA，但 `negative_lcia_policy` 配置为 `ignore` 或 `warning` |
 

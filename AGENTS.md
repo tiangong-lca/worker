@@ -44,9 +44,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unused dashmap dependency, unreachable retired pgmq/lca_jobs/lca_package_jobs dead functions, and duplicate result_query v1/v2 pagination and signed-cursor helpers; ownership, branch policy, fail-closed pgmq CLI guards, and public contracts remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: implemented directional (flow_id, flow_version, exchangeDirection) biosphere B / LCIA C indexing, isolated global private.lca_active_snapshots from user/subset builds, separated fatal unsupported_direction/invalid LCIA coverage gaps from normal unmatched flows, added same-process net technosphere exchange merging and controlled avoided-burden negative exchange balancing, and bumped calculation_contract fingerprint to 86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5; repo ownership, branch policy, and external API boundaries remain unchanged."
 related:
   - .docpact/config.yaml
   - docs/agents/repo-validation.md

@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
-lastReviewedNote: "Worker #401: added opt-in explicit defaultProvider resolution primitives, multi-output co-product allocation helper, and cross-repo RFC link while preserving default signed-flow-balance-v1 and tidas-reference-allocation-v5 runtime behavior."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: added same-process/same-flow/direction/location/provider net technosphere exchange merging and controlled avoided-burden balancing (BalanceSignMode::AvoidedBurdenSameSign for negative Product Input and negative Waste Output) while keeping positive co-product Outputs strictly opposite-sign only and preserving QRef/singular/self-loop safeguards."
 related:
   - docs/provider-linking.en.md
   - docs/rfc-explicit-provider-and-multi-output.md
@@ -63,13 +63,13 @@ c_r = raw_coefficient * reference_scale * selected_allocation_fraction
 c_i = sign(raw_reference_coefficient)
 ```
 
-Flow 类型决定后续处理。产品流与废物流中，非零的非参考交换形成待平衡量 `c_r`；基本流写入环境清单矩阵 `B`；其他流仅保留报告记录。显式或稀疏的零分配不扩大请求根的依赖集合，不计入匹配统计，也不写入 `A` 或 `B`。分配字段和历史格式见[产品分配与历史格式](#产品分配与历史格式)。
+Flow 类型决定后续处理。产品流与废物流中，同一过程内共享相同 `(flow_id, flow_version, direction, location, explicit_provider)` 的非参考交换先按净量合并（多行净和在闭合容差内抵消为零时直接消除，不产生多余边或未闭合项；不同方向如原料 Input 与副产品 Output 不合并），非零净量形成待平衡量 `c_r`；基本流按 `(flow_id, flow_version, exchangeDirection)` 写入环境清单矩阵 `B`；其他流仅保留报告记录。显式或稀疏的零分配不扩大请求根的依赖集合，不计入匹配统计，也不写入 `A` 或 `B`。分配字段和历史格式见[产品分配与历史格式](#产品分配与历史格式)。
 
 ## 查找合格的参考交换
 
 普通公开计算只接纳 `state_code = 100` 的过程。允许本人草稿的范围还可接纳属于当前用户的 `0`；预留发布段 `101..199`（含已发布 Result `120`）不具有该数值资格。未进入本次范围的过程不会出现在候选拒绝记录中。
 
-Worker 按 `(Flow UUID, resolved version)` 为定量参考交换建立索引。已声明的 `@version` 按精确版本解析；省略时，按快照可见范围确定一次版本并冻结。同一 UUID 的多个实际使用版本可以共存。候选须匹配该 Flow 身份、单位兼容，且参考系数 `c_i` 与 `c_r` 符号相反。一个过程仅在非参考交换中列出该 Flow，不足以供应该交换。产品、废物、输入、输出这些标签本身都不能确定平衡方向。
+Worker 按 `(Flow UUID, resolved version)` 为定量参考交换建立索引。已声明的 `@version` 按精确版本解析；省略时，按快照可见范围确定一次版本并冻结。同一 UUID 的多个实际使用版本可以共存。普通需求/供应平衡要求候选匹配该 Flow 身份、单位兼容，且参考系数 `c_i` 与 `c_r` 符号相反（`BalanceSignMode::OppositeSignOnly`，产生非负活动需求）。对受控避免负荷交换——仅限净数量为负的 `Product` `Input`（避免产品抵扣）以及净数量为负的 `Waste` `Output`（避免废物处理抵扣）——启用 `BalanceSignMode::AvoidedBurdenSameSign`，要求候选参考系数 `c_i` 与 `c_r` 同号并产生非正活动需求 `activity_requirement_i = (-c_r / c_i) * w_i <= 0`，使 `c_r + sum(c_i * activity_requirement_i) = 0`；正数量的非参考副产品 `Output` 仍严格保持 `OppositeSignOnly`，不会被错误抵扣。一个过程仅在非参考交换中列出该 Flow，不足以供应该交换。
 
 核对符号时，`Waste Input +1000` 与 `Waste Output -1000` 的原始系数均为 `−1000`，归一后均可平衡正的待平衡量。`Waste Output +1000` 归一后为 `+1`，可平衡负的待平衡量。同一过程自己的参考交换若符合条件也可参与，选中后写入对角项 `A[i,i]`。
 
@@ -89,7 +89,7 @@ Worker 按 `(Flow UUID, resolved version)` 为定量参考交换建立索引。�
 
 ## 写入矩阵并检查边界
 
-设 `w_i` 为归一化后的供应份额。产品分配已决定 `c_r` 的大小。供应组合决定由哪些过程承担这笔量，各份额之和为 1，活动需求非负。
+设 `w_i` 为归一化后的供应份额。产品分配已决定 `c_r` 的大小。供应组合决定由哪些过程承担这笔量，各份额之和为 1；普通平衡的活动需求非负，受控避免负荷平衡的活动需求非正，且既有定量参考校验、自环阈值（`|A[i,i]| >= self_loop_cutoff`）与奇异风险（`|1 - A[i,i]| <= singular_eps`）保护保持不变。
 
 ```text
 activity_requirement_i = (-c_r / c_i) * w_i
