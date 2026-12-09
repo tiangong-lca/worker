@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-12-09"
-lastReviewedCommit: "21be7e9b7ceac99a261873f07c4fbbefc36bc2dc"
-lastReviewedNote: "Worker #412: reviewed directional biosphere B/LCIA C axis (flow-version-direction-v1), global active-snapshot isolation, fatal vs normal LCIA coverage gates, net technosphere exchange merging and controlled avoided-burden balancing (sparse-signed-flow-balance.v2), and calculation_contract fingerprint bump; governance rules, ownership, and coverage remain unchanged."
+lastReviewedAt: "2026-12-10"
+lastReviewedCommit: "1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1"
+lastReviewedNote: "Worker #414: hardened C-01/C-02 net-merge relative cancellation tolerance, zero-row filtering, overflow fail-closed check, opt-in explicit-provider merge partitioning, calculation_fingerprint reuse gate, directional_lcia sub-epsilon biosphere retention, and pre-upload fatal LCIA coverage rejection; governance rules, ownership, and coverage remain unchanged."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.

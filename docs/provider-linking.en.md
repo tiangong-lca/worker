@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: added same-process/same-flow/direction/location/provider net technosphere exchange merging and controlled avoided-burden balancing (BalanceSignMode::AvoidedBurdenSameSign for negative Product Input and negative Waste Output) while keeping positive co-product Outputs strictly opposite-sign only and preserving QRef/singular/self-loop safeguards."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: hardened net technosphere exchange merge to use pure relative opposing-sign cancellation tolerance (preserving small same-sign sums), skip zero-amount rows, fail closed on overflow, and partition by explicit_provider only when explicit provider hints are enabled."
 related:
   - docs/provider-linking.md
   - docs/rfc-explicit-provider-and-multi-output.md
@@ -63,7 +63,7 @@ c_r = raw_coefficient * reference_scale * selected_allocation_fraction
 c_i = sign(raw_reference_coefficient)
 ```
 
-Flow type determines the next step. Non-reference product and waste exchanges sharing `(process_idx, flow_id, flow_version, direction, location, explicit_provider)` are net-merged first (multiple rows whose sum cancels within closure tolerance are eliminated without spurious edges or unresolved balances, while distinct directions such as feedstock Input vs co-product Output stay separate); remaining nonzero net exchanges form residuals `c_r`. Elementary flows enter the environmental inventory matrix `B` indexed by `(flow_id, flow_version, exchangeDirection)`. Other flows are retained for reporting only. An explicit or sparse zero allocation adds no request-root dependencies, matching counts or entries in `A` or `B`. See [Product allocation and historical formats](#product-allocation-and-historical-formats) for field and compatibility rules.
+Flow type determines the next step. Non-reference nonzero product and waste exchanges sharing `(process_idx, flow_id, flow_version, direction, location)`—plus `explicit_provider` only when explicit provider hints are enabled—are net-merged first (opposing-sign rows whose net sum cancels within pure relative closure tolerance `SIGNED_FLOW_CLOSURE_TOLERANCE * max_abs_amount` are eliminated without spurious edges or unresolved balances, while small same-sign sums are preserved, floating-point overflow fails closed, and distinct directions such as feedstock Input vs co-product Output stay separate); remaining nonzero net exchanges form residuals `c_r`. Elementary flows enter the environmental inventory matrix `B` indexed by `(flow_id, flow_version, exchangeDirection)`. Other flows are retained for reporting only. An explicit or sparse zero allocation adds no request-root dependencies, matching counts or entries in `A` or `B`. See [Product allocation and historical formats](#product-allocation-and-historical-formats) for field and compatibility rules.
 
 ## Find eligible reference exchanges
 

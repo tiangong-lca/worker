@@ -25,9 +25,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: documented directional (flow_id, flow_version, exchangeDirection) biosphere B/LCIA C indexing, global lca_active_snapshots isolation from user/subset builds, fatal vs normal LCIA coverage gate separation, and calculation contract bump to 86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedNote: "Worker #414: enforced calculation_fingerprint inside decoded snapshot-reuse checks and added fail-fast pre-upload rejection for fatal LCIA coverage gaps (unsupported_direction > 0, invalid > 0) before S3 artifact upload; external API wire contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml
