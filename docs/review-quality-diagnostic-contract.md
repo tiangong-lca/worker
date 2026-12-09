@@ -28,9 +28,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/agents/repo-validation.md
   - docs/agents/repo-architecture.md
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs; Review Admin quality diagnostic job, joint pending-review matrix, and informational report contract remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: updated review_quality_diagnostic_runner.rs MatrixReadinessInput literal with additive lcia_factor_coverage: None; Review Admin quality diagnostic job, joint pending-review matrix, and informational report contract remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

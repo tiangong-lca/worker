@@ -34,7 +34,7 @@ use crate::{
         CalculationBundleWriter, upload_built_calculation_bundle,
     },
     calculation_evidence::{
-        LcaCalculationEvidence, validate_calculation_evidence,
+        LcaCalculationEvidence, ensure_no_fatal_lcia_coverage_gaps, validate_calculation_evidence,
         validate_calculation_evidence_binding,
     },
     compiled_graph::CompiledReleaseEvidence,
@@ -1427,6 +1427,7 @@ async fn handle_job_payload_with_worker_lease(
                     anyhow::anyhow!("versioned snapshot build produced no calculation evidence")
                 })?;
                 validate_calculation_evidence(&evidence)?;
+                ensure_no_fatal_lcia_coverage_gaps(&evidence)?;
                 if evidence.scope_manifest_sha256 != versioned.scope_manifest_sha256 {
                     return Err(anyhow::anyhow!(
                         "versioned snapshot build produced scope evidence drift"
@@ -1461,7 +1462,12 @@ async fn handle_job_payload_with_worker_lease(
             })?;
 
             let source_hash = fetch_snapshot_source_hash(&state.pool, resolved_snapshot_id).await?;
-            if let Some(scope_value) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(scope_value) = should_upsert_active_snapshot(
+                scope.as_deref(),
+                include_user_id,
+                data_scope.as_deref(),
+                request_roots.as_deref(),
+            ) {
                 upsert_active_snapshot(
                     &state.pool,
                     scope_value,
@@ -4636,6 +4642,31 @@ async fn fetch_snapshot_source_hash(
     }
 }
 
+/// Only global, non-user, non-subset builds may overwrite the shared `private.lca_active_snapshots`
+/// pointer for a scope (e.g., `scope = 'full_library'`). Single-user `public_plus_owner_draft` /
+/// `include_user_id` builds and request-root subset builds are user/request-scoped and must never
+/// clobber the global active snapshot pointer.
+fn should_upsert_active_snapshot<'a>(
+    scope: Option<&'a str>,
+    include_user_id: Option<Uuid>,
+    data_scope: Option<&str>,
+    request_roots: Option<&[RequestRootProcess]>,
+) -> Option<&'a str> {
+    if include_user_id.is_some() {
+        return None;
+    }
+    if data_scope
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return None;
+    }
+    if request_roots.is_some_and(|roots| !roots.is_empty()) {
+        return None;
+    }
+    scope.map(str::trim).filter(|value| !value.is_empty())
+}
+
 async fn upsert_active_snapshot(
     pool: &PgPool,
     scope: &str,
@@ -6134,20 +6165,28 @@ mod tests {
         };
         let current_policy = crate::NUMERICAL_SNAPSHOT_POLICY_VERSION;
 
-        // Fingerprint emitted before the default provider policy was part of the descriptor.
-        let previous_fingerprint =
-            "40002f1de748504cd46c93cae91cc1b204907fadf1ac720f3528d240740e2e39";
-        for recorded in [None, Some(previous_fingerprint.to_owned())] {
-            let mut historical = config(Some(current_policy), None, None);
-            historical.calculation_fingerprint = recorded;
-            let bytes = serde_json::to_vec(&historical).unwrap();
-            let decoded = serde_json::from_slice(&bytes).unwrap();
-            assert!(
-                ensure_numerical_snapshot_policy(&decoded, snapshot_id, SNAPSHOT_ARTIFACT_FORMAT)
+        // Fingerprints emitted before default-provider lineage and directional biosphere/avoided-burden
+        // semantics were part of the calculation contract descriptor.
+        for previous_fingerprint in [
+            "40002f1de748504cd46c93cae91cc1b204907fadf1ac720f3528d240740e2e39",
+            "6eeab56848fd76adc35c821825c3a0706cd5a854841f511ff50d6029ff12de36",
+        ] {
+            for recorded in [None, Some(previous_fingerprint.to_owned())] {
+                let mut historical = config(Some(current_policy), None, None);
+                historical.calculation_fingerprint = recorded;
+                let bytes = serde_json::to_vec(&historical).unwrap();
+                let decoded = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    ensure_numerical_snapshot_policy(
+                        &decoded,
+                        snapshot_id,
+                        SNAPSHOT_ARTIFACT_FORMAT
+                    )
                     .unwrap_err()
                     .to_string()
                     .contains("calculation_contract_mismatch")
-            );
+                );
+            }
         }
 
         // Fresh ordinary global/subset snapshot: admitted for new compute.
@@ -6229,6 +6268,61 @@ mod tests {
                 SNAPSHOT_ARTIFACT_FORMAT
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn active_snapshot_pointer_is_only_updated_for_global_non_user_non_subset_builds() {
+        use super::should_upsert_active_snapshot;
+
+        let user_id = Uuid::new_v4();
+        let root = RequestRootProcess {
+            process_id: Uuid::new_v4(),
+            process_version: "01.00.000".to_owned(),
+        };
+
+        assert_eq!(
+            should_upsert_active_snapshot(Some("full_library"), None, None, None),
+            Some("full_library")
+        );
+        assert_eq!(
+            should_upsert_active_snapshot(Some("  data_product  "), None, Some(" "), Some(&[])),
+            Some("data_product")
+        );
+        assert_eq!(
+            should_upsert_active_snapshot(Some("   "), None, None, None),
+            None
+        );
+        assert_eq!(should_upsert_active_snapshot(None, None, None, None), None);
+        // Single-user public_plus_owner_draft build must NOT overwrite global full_library pointer.
+        assert_eq!(
+            should_upsert_active_snapshot(
+                Some("full_library"),
+                Some(user_id),
+                Some("public_plus_owner_draft"),
+                None,
+            ),
+            None
+        );
+        // Any include_user_id build (all_data / current_user) must NOT overwrite global pointer.
+        assert_eq!(
+            should_upsert_active_snapshot(Some("full_library"), Some(user_id), None, None),
+            None
+        );
+        // Named data_scope build must NOT overwrite global pointer.
+        assert_eq!(
+            should_upsert_active_snapshot(
+                Some("full_library"),
+                None,
+                Some("public_plus_owner_draft"),
+                None,
+            ),
+            None
+        );
+        // Request-root subset build must NOT overwrite global pointer.
+        assert_eq!(
+            should_upsert_active_snapshot(Some("full_library"), None, None, Some(&[root])),
+            None
         );
     }
 

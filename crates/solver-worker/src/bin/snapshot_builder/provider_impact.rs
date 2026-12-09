@@ -115,6 +115,133 @@ pub(super) struct FrozenSources {
 }
 
 impl FrozenSources {
+    #[cfg(test)]
+    pub(super) fn from_flows_and_methods(
+        flows: Vec<FlowRow>,
+        methods: &[super::ImpactFactorSet],
+    ) -> Self {
+        let property_id = Uuid::from_u128(0xFFFF_0001);
+        let unit_group_id = Uuid::from_u128(0xFFFF_0002);
+        let mut documents = BTreeMap::new();
+        for flow in flows {
+            let identity = Identity {
+                dataset_type: CompiledReleaseSourceDatasetType::Flow,
+                id: flow.id,
+                version: flow.version.clone(),
+            };
+            documents.insert(
+                identity.clone(),
+                Document {
+                    identity,
+                    document_sha256: "0".repeat(64),
+                    document: flow.json,
+                    user_id: flow.user_id,
+                    state_code: flow.state_code,
+                    model_id: None,
+                    model_version: None,
+                    team_id: flow.team_id,
+                    review_id: flow.review_id,
+                },
+            );
+        }
+        for method in methods {
+            let identity = Identity {
+                dataset_type: CompiledReleaseSourceDatasetType::LciaMethod,
+                id: method.impact_id,
+                version: method.method_version.clone(),
+            };
+            documents.insert(
+                identity.clone(),
+                Document {
+                    identity,
+                    document_sha256: "0".repeat(64),
+                    document: json!({
+                        "LCIAMethodDataSet": {
+                            "LCIAMethodInformation": {
+                                "dataSetInformation": {
+                                    "common:UUID": method.impact_id.to_string(),
+                                    "common:name": [{ "@xml:lang": "en", "#text": method.impact_name }]
+                                }
+                            }
+                        }
+                    }),
+                    user_id: None,
+                    state_code: 100,
+                    model_id: None,
+                    model_version: None,
+                    team_id: None,
+                    review_id: None,
+                },
+            );
+        }
+        let fp_identity = Identity {
+            dataset_type: CompiledReleaseSourceDatasetType::FlowProperty,
+            id: property_id,
+            version: "01.00.000".to_owned(),
+        };
+        documents.insert(
+            fp_identity.clone(),
+            Document {
+                identity: fp_identity,
+                document_sha256: "0".repeat(64),
+                document: json!({
+                    "flowPropertyDataSet": {
+                        "flowPropertiesInformation": {
+                            "dataSetInformation": { "common:UUID": property_id.to_string() },
+                            "quantitativeReference": {
+                                "referenceToReferenceUnitGroup": {
+                                    "@type": "unit group data set",
+                                    "@refObjectId": unit_group_id.to_string(),
+                                    "@version": "01.00.000"
+                                }
+                            }
+                        }
+                    }
+                }),
+                user_id: None,
+                state_code: 100,
+                model_id: None,
+                model_version: None,
+                team_id: None,
+                review_id: None,
+            },
+        );
+        let ug_identity = Identity {
+            dataset_type: CompiledReleaseSourceDatasetType::UnitGroup,
+            id: unit_group_id,
+            version: "01.00.000".to_owned(),
+        };
+        documents.insert(
+            ug_identity.clone(),
+            Document {
+                identity: ug_identity,
+                document_sha256: "0".repeat(64),
+                document: json!({
+                    "unitGroupDataSet": {
+                        "unitGroupInformation": {
+                            "dataSetInformation": { "common:UUID": unit_group_id.to_string() },
+                            "quantitativeReference": { "referenceToReferenceUnit": "0" }
+                        },
+                        "units": {
+                            "unit": [{ "@dataSetInternalID": "0", "name": "kg" }]
+                        }
+                    }
+                }),
+                user_id: None,
+                state_code: 100,
+                model_id: None,
+                model_version: None,
+                team_id: None,
+                review_id: None,
+            },
+        );
+        Self {
+            documents,
+            omitted_flows: BTreeMap::new(),
+            reads: Cell::new(0),
+        }
+    }
+
     fn document(
         &self,
         kind: CompiledReleaseSourceDatasetType,

@@ -25,9 +25,9 @@ checkPaths:
   - crates/solver-worker/src/worker_jobs.rs
   - docs/lca-api-contract.md
   - docs/agents/repo-validation.md
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs/queue.rs and deduplicating internal result_query helpers; V3 Portal LCIA projection schemas, hashes, staging, and package binding remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: reviewed C-01/C-02 changes in db.rs and queue.rs (active-snapshot pointer isolation and fatal LCIA coverage gate separation); V3 Portal LCIA projection schemas, hashes, staging, and package binding remain unchanged."
 related:
   - ../../../AGENTS.md
   - ../../../.docpact/config.yaml

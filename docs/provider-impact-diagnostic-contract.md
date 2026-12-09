@@ -17,9 +17,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder/**
   - crates/solver-worker/tests/provider_impact_cli.rs
   - crates/solver-worker/tests/fixtures/provider_impact_v1/**
-lastReviewedAt: "2026-11-19"
-lastReviewedCommit: "3cba273e5e029fadd62278498116cc27240186de"
-lastReviewedNote: "Worker #288 review corrected ambient online-argument parsing and froze offline source-closure limits. Native provider/matrix semantics, online configuration, numerical fingerprint and ownership boundaries remain unchanged."
+lastReviewedAt: "2026-12-09"
+lastReviewedCommit: "21be7e9b7ceac99a261873f07c4fbbefc36bc2dc"
+lastReviewedNote: "Worker #412: verified frozen provider-impact CLI, input/report schemas, and overlay admission remain unchanged while reusing updated native directional biosphere and net-merged avoided-burden compilation; only a #[cfg(test)] FrozenSources helper was added."
 related:
   - AGENTS.md
   - .docpact/config.yaml

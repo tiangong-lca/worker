@@ -136,6 +136,54 @@ pub fn normalize_reference_coefficient(raw_coefficient: f64) -> anyhow::Result<R
     })
 }
 
+/// Sign-matching rule for balancing a non-zero residual technosphere exchange against
+/// reference ports of the same flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceSignMode {
+    /// Standard demand/supply balance: residual and provider reference must have opposite signs,
+    /// yielding non-negative activity requirements (`activity_requirement >= 0.0`).
+    #[default]
+    OppositeSignOnly,
+    /// Controlled avoided-burden credit (negative `Product` `Input` or negative `Waste` `Output`):
+    /// residual and provider reference share the same sign, yielding non-positive activity
+    /// requirements (`activity_requirement <= 0.0`) so `residual + ref * req = 0`.
+    AvoidedBurdenSameSign,
+}
+
+impl BalanceSignMode {
+    /// Returns whether a finite, non-zero `reference_coefficient` is sign-compatible with a
+    /// finite, non-zero `residual_coefficient` under this balance mode.
+    #[must_use]
+    pub fn matches_reference_sign(
+        self,
+        residual_coefficient: f64,
+        reference_coefficient: f64,
+    ) -> bool {
+        if !residual_coefficient.is_finite()
+            || !reference_coefficient.is_finite()
+            || residual_coefficient == 0.0
+            || reference_coefficient == 0.0
+        {
+            return false;
+        }
+        match self {
+            Self::OppositeSignOnly => residual_coefficient * reference_coefficient < 0.0,
+            Self::AvoidedBurdenSameSign => residual_coefficient * reference_coefficient > 0.0,
+        }
+    }
+
+    /// Returns the required reference sign (`+1.0` or `-1.0`) for diagnostics on unresolved
+    /// balances.
+    #[must_use]
+    pub fn required_reference_sign(self, residual_coefficient: f64) -> f64 {
+        match self {
+            Self::OppositeSignOnly => -residual_coefficient.signum(),
+            Self::AvoidedBurdenSameSign => residual_coefficient.signum(),
+        }
+    }
+}
+
 /// Resolves one residual coefficient against one or more opposite-sign reference ports.
 ///
 /// Routing weights must be finite, non-negative, and close to one. Every selected reference
@@ -145,6 +193,25 @@ pub fn normalize_reference_coefficient(raw_coefficient: f64) -> anyhow::Result<R
 pub fn resolve_weighted_balance(
     residual_coefficient: f64,
     ports: &[WeightedReferencePort],
+) -> anyhow::Result<SignedFlowBalance> {
+    resolve_weighted_balance_with_mode(
+        residual_coefficient,
+        ports,
+        BalanceSignMode::OppositeSignOnly,
+    )
+}
+
+/// Resolves one residual coefficient against one or more reference ports under an explicit
+/// `BalanceSignMode`.
+///
+/// Under `OppositeSignOnly`, reference ports must oppose the residual sign and activity
+/// requirements are finite and non-negative. Under `AvoidedBurdenSameSign`, reference ports must
+/// match the residual sign and activity requirements are finite and non-positive, closing the
+/// signed flow balance (`residual + sum(ref_i * req_i) == 0`).
+pub fn resolve_weighted_balance_with_mode(
+    residual_coefficient: f64,
+    ports: &[WeightedReferencePort],
+    mode: BalanceSignMode,
 ) -> anyhow::Result<SignedFlowBalance> {
     ensure!(
         residual_coefficient.is_finite(),
@@ -188,18 +255,29 @@ pub fn resolve_weighted_balance(
             reference_coefficient.is_finite() && reference_coefficient != 0.0,
             "reference port coefficient must be finite and non-zero"
         );
-        if residual_coefficient * reference_coefficient >= 0.0 {
-            bail!(
-                "reference port coefficient must have the opposite sign to the residual coefficient"
-            );
+        if !mode.matches_reference_sign(residual_coefficient, reference_coefficient) {
+            match mode {
+                BalanceSignMode::OppositeSignOnly => bail!(
+                    "reference port coefficient must have the opposite sign to the residual coefficient"
+                ),
+                BalanceSignMode::AvoidedBurdenSameSign => bail!(
+                    "avoided-burden reference port coefficient must have the same sign as the residual coefficient"
+                ),
+            }
         }
 
         let activity_requirement =
             (-residual_coefficient / reference_coefficient) * port.routing_weight;
-        ensure!(
-            activity_requirement.is_finite() && activity_requirement >= 0.0,
-            "activity requirement must be finite and non-negative"
-        );
+        match mode {
+            BalanceSignMode::OppositeSignOnly => ensure!(
+                activity_requirement.is_finite() && activity_requirement >= 0.0,
+                "activity requirement must be finite and non-negative"
+            ),
+            BalanceSignMode::AvoidedBurdenSameSign => ensure!(
+                activity_requirement.is_finite() && activity_requirement <= 0.0,
+                "avoided-burden activity requirement must be finite and non-positive"
+            ),
+        }
         balanced_coefficient += reference_coefficient * activity_requirement;
         contributions.push(BalanceContribution {
             reference_coefficient,
@@ -226,8 +304,9 @@ pub fn resolve_weighted_balance(
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::{
-        SignedFlowDirection, TechnosphereBoundaryPolicy, WeightedReferencePort,
-        normalize_reference_coefficient, resolve_weighted_balance, signed_coefficient,
+        BalanceSignMode, SignedFlowDirection, TechnosphereBoundaryPolicy, WeightedReferencePort,
+        normalize_reference_coefficient, resolve_weighted_balance,
+        resolve_weighted_balance_with_mode, signed_coefficient,
     };
 
     #[test]
@@ -388,5 +467,63 @@ mod tests {
             .expect("waste balance");
             assert_eq!(balance.contributions[0].activity_requirement, 5.0);
         }
+    }
+
+    #[test]
+    fn avoided_burden_same_sign_balances_negative_product_input_and_negative_waste_output() {
+        // Negative Product Input: dir = Input (-1), amount = -6380 => residual_coefficient = +6380
+        // Balanced against Product Output reference (+1.0) => activity_requirement = -6380.
+        let product_residual =
+            signed_coefficient(SignedFlowDirection::Input, -6_380.0).expect("product residual");
+        assert_eq!(product_residual, 6_380.0);
+        let product_balance = resolve_weighted_balance_with_mode(
+            product_residual,
+            &[
+                WeightedReferencePort {
+                    reference_coefficient: 1.0,
+                    routing_weight: 0.4,
+                },
+                WeightedReferencePort {
+                    reference_coefficient: 1.0,
+                    routing_weight: 0.6,
+                },
+            ],
+            BalanceSignMode::AvoidedBurdenSameSign,
+        )
+        .expect("avoided product credit");
+        assert_eq!(product_balance.contributions.len(), 2);
+        assert!((product_balance.contributions[0].activity_requirement - (-2_552.0)).abs() < 1e-12);
+        assert!((product_balance.contributions[1].activity_requirement - (-3_828.0)).abs() < 1e-12);
+        assert!(product_balance.closure_residual.abs() <= 1e-12);
+
+        // Negative Waste Output: dir = Output (+1), amount = -700 => residual_coefficient = -700
+        // Balanced against Waste Input reference (-1.0) => activity_requirement = -700.
+        let waste_residual =
+            signed_coefficient(SignedFlowDirection::Output, -700.0).expect("waste residual");
+        assert_eq!(waste_residual, -700.0);
+        let waste_balance = resolve_weighted_balance_with_mode(
+            waste_residual,
+            &[WeightedReferencePort {
+                reference_coefficient: -1.0,
+                routing_weight: 1.0,
+            }],
+            BalanceSignMode::AvoidedBurdenSameSign,
+        )
+        .expect("avoided waste treatment credit");
+        assert_eq!(waste_balance.contributions[0].activity_requirement, -700.0);
+        assert_eq!(waste_balance.closure_residual, 0.0);
+
+        // AvoidedBurdenSameSign rejects opposite-sign reference ports.
+        assert!(
+            resolve_weighted_balance_with_mode(
+                product_residual,
+                &[WeightedReferencePort {
+                    reference_coefficient: -1.0,
+                    routing_weight: 1.0,
+                }],
+                BalanceSignMode::AvoidedBurdenSameSign,
+            )
+            .is_err()
+        );
     }
 }

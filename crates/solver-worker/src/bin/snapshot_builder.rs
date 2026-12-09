@@ -38,7 +38,8 @@ use solver_worker::calculation_evidence::{
     LciaUncharacterizedRecord, MISSING_FACTOR_SEMANTICS, PUBLIC_PLUS_OWNER_DRAFT_SCOPE,
     PublicOwnerDraftBuildRequest, RELEASE_METHOD_IDENTITIES, REPLAY_ARTIFACT_FORMAT,
     REPLAY_COVERAGE_SCHEMA_VERSION, ValidatedPublicOwnerDraftScope, canonical_json_bytes,
-    sha256_bytes, validate_calculation_evidence, validate_public_owner_draft_build_request,
+    ensure_no_fatal_lcia_coverage_gaps, sha256_bytes, validate_calculation_evidence,
+    validate_public_owner_draft_build_request,
 };
 use solver_worker::compiled_graph::{
     CompiledAllocationStats, CompiledBalanceResolution, CompiledBiosphereEdge,
@@ -75,8 +76,8 @@ use solver_worker::scope_closure::{
     DataSnapshotManifest, DatasetCategory, ensure_certificate_scope_closure_boundary_policy,
 };
 use solver_worker::signed_flow::{
-    ReferencePivot, SIGNED_FLOW_CLOSURE_TOLERANCE, TechnosphereBoundaryPolicy,
-    WeightedReferencePort, normalize_reference_coefficient, resolve_weighted_balance,
+    BalanceSignMode, ReferencePivot, SIGNED_FLOW_CLOSURE_TOLERANCE, TechnosphereBoundaryPolicy,
+    WeightedReferencePort, normalize_reference_coefficient, resolve_weighted_balance_with_mode,
     signed_coefficient,
 };
 use solver_worker::snapshot_artifacts::{
@@ -433,10 +434,192 @@ fn parse_exchange_direction(value: Option<&str>) -> Option<ExchangeDirection> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExplicitProviderHint {
     process_id: Uuid,
     process_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct BiosphereFlowAxisKey {
+    flow_id: Uuid,
+    flow_version: String,
+    direction: ExchangeDirection,
+}
+
+impl BiosphereFlowAxisKey {
+    fn new(flow_id: Uuid, flow_version: impl Into<String>, direction: ExchangeDirection) -> Self {
+        Self {
+            flow_id,
+            flow_version: flow_version.into(),
+            direction,
+        }
+    }
+}
+
+fn exchange_direction_from_compiled(direction: CompiledExchangeDirection) -> ExchangeDirection {
+    match direction {
+        CompiledExchangeDirection::Input => ExchangeDirection::Input,
+        CompiledExchangeDirection::Output => ExchangeDirection::Output,
+    }
+}
+
+fn biosphere_axis_keys_from_flows(flows: &[CompiledFlow]) -> BTreeSet<BiosphereFlowAxisKey> {
+    flows
+        .iter()
+        .filter(|flow| flow.space == CompiledFlowSpace::Biosphere)
+        .filter_map(|flow| {
+            flow.direction.map(|direction| {
+                BiosphereFlowAxisKey::new(
+                    flow.flow_id,
+                    flow.flow_version.clone(),
+                    exchange_direction_from_compiled(direction),
+                )
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TechnosphereNetMergeKey {
+    process_idx: i32,
+    flow_id: Uuid,
+    flow_version: String,
+    direction: ExchangeDirection,
+    location: Option<String>,
+    explicit_provider: Option<ExplicitProviderHint>,
+    explicit_provider_malformed: bool,
+}
+
+/// Merges non-reference technosphere exchanges sharing the same
+/// `(process_idx, flow_id, flow_version, direction, location, explicit_provider)` into one net
+/// exchange while preserving distinct directions (e.g., feedstock Input vs co-product Output),
+/// distinct locations/providers, and invalid-allocation diagnostics.
+fn merge_net_technosphere_exchanges(
+    exchanges: &[ParsedExchange],
+    flow_space_by_identity: Option<&HashMap<FlowLinkIdentity, CompiledFlowSpace>>,
+) -> Vec<ParsedExchange> {
+    struct MergedSlot {
+        exchange: ParsedExchange,
+        max_abs_amount: f64,
+        merged_count: usize,
+        preserve_unmerged: bool,
+    }
+
+    let mut slots = Vec::<MergedSlot>::with_capacity(exchanges.len());
+    let mut slot_by_key = HashMap::<TechnosphereNetMergeKey, usize>::new();
+
+    for exchange in exchanges {
+        if exchange.is_reference_exchange {
+            continue;
+        }
+        if let Some(spaces) = flow_space_by_identity
+            && spaces.get(&flow_link_identity(exchange)) != Some(&CompiledFlowSpace::Technosphere)
+        {
+            continue;
+        }
+        if exchange.allocation_state == AllocationFractionState::Invalid {
+            slots.push(MergedSlot {
+                exchange: exchange.clone(),
+                max_abs_amount: 0.0,
+                merged_count: 1,
+                preserve_unmerged: true,
+            });
+            continue;
+        }
+        let Some(direction) = exchange.direction else {
+            continue;
+        };
+        let Some(amount) = exchange.amount.filter(|value| value.is_finite()) else {
+            continue;
+        };
+        let key = TechnosphereNetMergeKey {
+            process_idx: exchange.process_idx,
+            flow_id: exchange.flow_id,
+            flow_version: exchange.flow_version.clone(),
+            direction,
+            location: exchange.location.clone(),
+            explicit_provider: exchange.explicit_provider.clone(),
+            explicit_provider_malformed: exchange.explicit_provider_malformed,
+        };
+        if let Some(&slot_idx) = slot_by_key.get(&key) {
+            let slot = &mut slots[slot_idx];
+            let net_amount = slot.exchange.amount.unwrap_or(0.0) + amount;
+            slot.exchange.amount = net_amount.is_finite().then_some(net_amount);
+            if let (Some(existing_raw), Some(incoming_raw)) =
+                (slot.exchange.raw_amount, exchange.raw_amount)
+            {
+                let net_raw = existing_raw + incoming_raw;
+                slot.exchange.raw_amount = net_raw.is_finite().then_some(net_raw);
+            }
+            if let (Some(existing_signed), Some(incoming_signed)) = (
+                slot.exchange.signed_raw_coefficient,
+                exchange.signed_raw_coefficient,
+            ) {
+                let net_signed = existing_signed + incoming_signed;
+                slot.exchange.signed_raw_coefficient = net_signed.is_finite().then_some(net_signed);
+            }
+            slot.max_abs_amount = slot.max_abs_amount.max(amount.abs());
+            slot.merged_count += 1;
+        } else {
+            let slot_idx = slots.len();
+            slot_by_key.insert(key, slot_idx);
+            slots.push(MergedSlot {
+                exchange: exchange.clone(),
+                max_abs_amount: amount.abs(),
+                merged_count: 1,
+                preserve_unmerged: false,
+            });
+        }
+    }
+
+    slots
+        .into_iter()
+        .filter_map(|slot| {
+            if slot.preserve_unmerged {
+                return Some(slot.exchange);
+            }
+            let net_amount = slot.exchange.amount?;
+            if !net_amount.is_finite() || net_amount == 0.0 {
+                return None;
+            }
+            if slot.merged_count > 1
+                && net_amount.abs() <= SIGNED_FLOW_CLOSURE_TOLERANCE * slot.max_abs_amount.max(1.0)
+            {
+                return None;
+            }
+            Some(slot.exchange)
+        })
+        .collect()
+}
+
+/// Selects the controlled balance sign rule for a net non-reference technosphere exchange.
+///
+/// Only negative `Product` `Input` exchanges (avoided product credit, e.g., BAFU negative Inputs,
+/// USLCI `isAvoidedProduct`, or steam/electricity credits) and negative `Waste` `Output` exchanges
+/// (avoided waste treatment credit) enter `BalanceSignMode::AvoidedBurdenSameSign`. Positive
+/// non-reference co-product `Output` exchanges always remain `OppositeSignOnly` so co-products are
+/// never falsely credited.
+fn technosphere_balance_sign_mode(
+    exchange: &ParsedExchange,
+    source_flow_type: Option<CompiledSourceFlowType>,
+) -> BalanceSignMode {
+    let Some(direction) = exchange.direction else {
+        return BalanceSignMode::OppositeSignOnly;
+    };
+    let Some(amount) = exchange.amount else {
+        return BalanceSignMode::OppositeSignOnly;
+    };
+    if !amount.is_finite() || amount >= 0.0 {
+        return BalanceSignMode::OppositeSignOnly;
+    }
+    match (source_flow_type, direction) {
+        (Some(CompiledSourceFlowType::Product) | None, ExchangeDirection::Input)
+        | (Some(CompiledSourceFlowType::Waste), ExchangeDirection::Output) => {
+            BalanceSignMode::AvoidedBurdenSameSign
+        }
+        _ => BalanceSignMode::OppositeSignOnly,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1039,7 +1222,6 @@ struct ImpactFactorSet {
     impact_key: String,
     impact_name: String,
     unit: String,
-    factors_by_flow: HashMap<(Uuid, String), f64>,
     factors_by_flow_direction: HashMap<(Uuid, String, ExchangeDirection), f64>,
 }
 
@@ -1062,9 +1244,8 @@ struct CompiledScopeGraph {
 
 #[derive(Debug, Clone, Default)]
 struct ActiveLciaFactorSelection {
-    factors_by_impact: Vec<BTreeMap<FlowLinkIdentity, f64>>,
+    factors_by_impact: Vec<BTreeMap<BiosphereFlowAxisKey, f64>>,
     active_flow_versions: BTreeSet<(Uuid, String)>,
-    direction_by_flow: HashMap<Uuid, Option<ExchangeDirection>>,
 }
 
 #[derive(Debug)]
@@ -1640,7 +1821,14 @@ async fn replay_lcia_evidence(cli: &Cli) -> anyhow::Result<()> {
             .is_none_or(|policy| policy == solver_worker::lcia_nonregional::POLICY),
         "unsupported historical LCIA selection policy"
     );
+    anyhow::ensure!(
+        release.biosphere_axis_policy.as_deref().is_none_or(
+            |policy| policy == solver_worker::calculation_contract::BIOSPHERE_AXIS_POLICY
+        ),
+        "unsupported historical biosphere axis policy"
+    );
     let legacy_replay = release.lcia_selection_policy.is_none();
+    let legacy_direction_axis = release.biosphere_axis_policy.is_none();
     let observations = release
         .lcia_coverage_inputs
         .ok_or_else(|| anyhow::anyhow!("snapshot is missing LCIA replay inputs"))?;
@@ -1671,11 +1859,9 @@ async fn replay_lcia_evidence(cli: &Cli) -> anyhow::Result<()> {
     if legacy_replay {
         adapt_legacy_replay_factor_versions(&mut factors, &observations);
     }
-    let coverage = build_lcia_factor_coverage(
-        &observations,
-        &factors,
-        &unique_supported_direction_by_flow(&observations),
-    )?;
+    let legacy_directions =
+        legacy_direction_axis.then(|| unique_supported_direction_by_flow(&observations));
+    let coverage = build_lcia_factor_coverage(&observations, &factors, legacy_directions.as_ref())?;
     anyhow::ensure!(
         coverage.counts == evidence.lcia_factor_coverage.counts
             && coverage.by_method == evidence.lcia_factor_coverage.by_method,
@@ -1706,19 +1892,24 @@ async fn replay_lcia_evidence(cli: &Cli) -> anyhow::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     let mut bytes = 0_u64;
-    let record_count = visit_lcia_gaps(&observations, &factors, |record| {
-        let mut line = serde_json::to_vec(&record)?;
-        line.push(b'\n');
-        bytes = bytes
-            .checked_add(u64::try_from(line.len())?)
-            .ok_or_else(|| anyhow::anyhow!("replay output size overflow"))?;
-        anyhow::ensure!(
-            bytes <= 8 * 1024 * 1024 * 1024,
-            "requested replay exceeds 8 GiB; select a single method"
-        );
-        temporary.write_all(&line)?;
-        Ok(())
-    })?;
+    let record_count = visit_lcia_gaps(
+        &observations,
+        &factors,
+        legacy_directions.as_ref(),
+        |record| {
+            let mut line = serde_json::to_vec(&record)?;
+            line.push(b'\n');
+            bytes = bytes
+                .checked_add(u64::try_from(line.len())?)
+                .ok_or_else(|| anyhow::anyhow!("replay output size overflow"))?;
+            anyhow::ensure!(
+                bytes <= 8 * 1024 * 1024 * 1024,
+                "requested replay exceeds 8 GiB; select a single method"
+            );
+            temporary.write_all(&line)?;
+            Ok(())
+        },
+    )?;
     temporary.flush()?;
     temporary.persist_noclobber(output)?;
     println!(
@@ -2620,6 +2811,7 @@ fn attach_versioned_calculation_evidence(
         },
     };
     validate_calculation_evidence(&evidence)?;
+    ensure_no_fatal_lcia_coverage_gaps(&evidence)?;
     println!(
         "[calculation_evidence] {}",
         serde_json::to_string(&evidence)?
@@ -2649,6 +2841,7 @@ fn validate_reusable_snapshot_index(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("versioned reusable snapshot lacks calculation evidence"))?;
     validate_calculation_evidence(evidence)?;
+    ensure_no_fatal_lcia_coverage_gaps(evidence)?;
     if evidence.scope_manifest_sha256 != scope.scope_manifest_sha256
         || method.source_evidence.as_ref() != Some(&evidence.lcia_method_factor_source)
     {
@@ -3386,12 +3579,31 @@ async fn build_review_submit_overlay_graph(
     let mut flow_idx_by_identity = graph
         .flows
         .iter()
+        .filter(|flow| flow.space != CompiledFlowSpace::Biosphere)
         .map(|flow| (flow_link_identity_for_compiled_flow(flow), flow.flow_idx))
         .collect::<HashMap<_, _>>();
-    let baseline_flow_identities = flow_idx_by_identity
-        .keys()
+    let mut biosphere_flow_idx_by_axis = graph
+        .flows
+        .iter()
+        .filter(|flow| flow.space == CompiledFlowSpace::Biosphere)
+        .filter_map(|flow| {
+            flow.direction.map(|direction| {
+                (
+                    BiosphereFlowAxisKey::new(
+                        flow.flow_id,
+                        flow.flow_version.clone(),
+                        exchange_direction_from_compiled(direction),
+                    ),
+                    flow.flow_idx,
+                )
+            })
+        })
+        .collect::<HashMap<_, _>>();
+    let baseline_flow_identities = graph
+        .flows
+        .iter()
+        .map(flow_link_identity_for_compiled_flow)
         .filter(|identity| !identity.flow_version.is_empty() && identity.flow_version != "unknown")
-        .cloned()
         .collect::<HashSet<_>>();
     let mut baseline_omitted_versions = HashMap::<Uuid, String>::new();
     for identity in &baseline_flow_identities {
@@ -3427,50 +3639,75 @@ async fn build_review_submit_overlay_graph(
         .iter()
         .map(|flow| (flow_link_identity_for_compiled_flow(flow), flow.space))
         .collect::<HashMap<_, _>>();
-    flow_space_by_identity.extend(flow_meta.by_identity.iter().map(|(identity, meta)| {
+    let mut source_flow_type_by_identity = graph
+        .flows
+        .iter()
+        .map(|flow| (flow_link_identity_for_compiled_flow(flow), flow.source_type))
+        .collect::<HashMap<_, _>>();
+    for (identity, meta) in &flow_meta.by_identity {
         let source_type = classify_source_flow_type(&meta.json);
-        (identity.clone(), flow_space_for_source_type(source_type))
-    }));
+        source_flow_type_by_identity.insert(identity.clone(), source_type);
+        flow_space_by_identity.insert(identity.clone(), flow_space_for_source_type(source_type));
+    }
     validate_quantitative_references(
         &target_exchanges,
         std::slice::from_ref(&target_meta),
         &flow_space_by_identity,
     )?;
-    let missing_flow_identities = target_exchanges
+    let missing_non_biosphere_identities = target_exchanges
         .iter()
         .map(flow_link_identity)
-        .filter(|identity| !flow_idx_by_identity.contains_key(identity))
+        .filter(|identity| {
+            flow_space_by_identity.get(identity) != Some(&CompiledFlowSpace::Biosphere)
+                && !flow_idx_by_identity.contains_key(identity)
+        })
         .collect::<BTreeSet<_>>();
-    for identity in &missing_flow_identities {
+    for identity in &missing_non_biosphere_identities {
         let flow_idx =
             i32::try_from(graph.flows.len()).map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
-        let source_type = flow_meta
-            .by_identity
+        let source_type = source_flow_type_by_identity
             .get(identity)
-            .map_or(CompiledSourceFlowType::Other, |meta| {
-                classify_source_flow_type(&meta.json)
-            });
+            .copied()
+            .unwrap_or(CompiledSourceFlowType::Other);
         let space = flow_space_for_source_type(source_type);
-        let kind = if source_type == CompiledSourceFlowType::Elementary {
-            CompiledFlowKind::Elementary
-        } else {
-            CompiledFlowKind::Product
-        };
         graph.flows.push(CompiledFlow {
             flow_idx,
             flow_id: identity.flow_id,
             flow_version: identity.flow_version.clone(),
-            kind,
+            direction: None,
+            kind: CompiledFlowKind::Product,
             space,
             source_type,
         });
         flow_idx_by_identity.insert(identity.clone(), flow_idx);
     }
-    let elementary_flow_idx = graph
-        .flows
+    let missing_biosphere_axes = target_exchanges
         .iter()
-        .filter_map(|flow| (flow.space == CompiledFlowSpace::Biosphere).then_some(flow.flow_idx))
-        .collect::<HashSet<_>>();
+        .filter_map(|exchange| {
+            let identity = flow_link_identity(exchange);
+            if flow_space_by_identity.get(&identity) != Some(&CompiledFlowSpace::Biosphere) {
+                return None;
+            }
+            let direction = exchange.direction?;
+            let axis =
+                BiosphereFlowAxisKey::new(identity.flow_id, identity.flow_version, direction);
+            (!biosphere_flow_idx_by_axis.contains_key(&axis)).then_some(axis)
+        })
+        .collect::<BTreeSet<_>>();
+    for axis in &missing_biosphere_axes {
+        let flow_idx =
+            i32::try_from(graph.flows.len()).map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
+        graph.flows.push(CompiledFlow {
+            flow_idx,
+            flow_id: axis.flow_id,
+            flow_version: axis.flow_version.clone(),
+            direction: Some(compiled_exchange_direction(axis.direction)),
+            kind: CompiledFlowKind::Elementary,
+            space: CompiledFlowSpace::Biosphere,
+            source_type: CompiledSourceFlowType::Elementary,
+        });
+        biosphere_flow_idx_by_axis.insert(axis.clone(), flow_idx);
+    }
 
     let mut process_meta = graph
         .processes
@@ -3500,20 +3737,17 @@ async fn build_review_submit_overlay_graph(
     for ports in reference_port_map.values_mut() {
         sort_reference_port_candidates(ports, &process_meta);
     }
-    let source_flow_type_by_identity = graph
-        .flows
-        .iter()
-        .map(|flow| (flow_link_identity_for_compiled_flow(flow), flow.source_type))
-        .collect::<HashMap<_, _>>();
     graph.reference_ports =
         compiled_reference_ports_from_map(&reference_port_map, &source_flow_type_by_identity);
     graph.provider_outputs = legacy_provider_outputs_from_reference_port_map(&reference_port_map);
 
     for exchange in &target_exchanges {
-        if let Some(flow_idx) = flow_idx_by_identity
-            .get(&flow_link_identity(exchange))
-            .copied()
-            && elementary_flow_idx.contains(&flow_idx)
+        let Some(direction) = exchange.direction else {
+            continue;
+        };
+        let axis =
+            BiosphereFlowAxisKey::new(exchange.flow_id, exchange.flow_version.clone(), direction);
+        if let Some(&flow_idx) = biosphere_flow_idx_by_axis.get(&axis)
             && let Some(amount) = exchange.amount
         {
             let value = biosphere_gross_value(amount);
@@ -3528,14 +3762,16 @@ async fn build_review_submit_overlay_graph(
         }
     }
 
-    let balance_batch = compile_signed_flow_balances(
+    let balance_batch = compile_signed_flow_balances_with_source_types(
         &target_exchanges,
         &flow_space_by_identity,
+        Some(&source_flow_type_by_identity),
         &reference_port_map,
         &process_meta,
         &graph.processes,
         provider_rule,
         provider_lineage,
+        false,
     )?;
     graph.provider_decisions.extend(balance_batch.decisions);
     graph
@@ -4094,7 +4330,6 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
     if let Some(bundle) = &method.static_bundle {
         let mut out = Vec::with_capacity(bundle.methods.len());
         for source_method in &bundle.methods {
-            let mut factor_map = HashMap::new();
             let mut directional_factor_map = HashMap::new();
             for factor in solver_worker::lcia_nonregional::prepare_static_method(
                 bundle,
@@ -4107,18 +4342,11 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
                 };
                 insert_default_factor(
                     &mut directional_factor_map,
-                    (factor.flow_id, factor.flow_version.clone(), direction),
-                    factor.value,
-                    source_method.method_id,
-                )?;
-                accumulate_finite_factor(
-                    &mut factor_map,
-                    (factor.flow_id, factor.flow_version),
+                    (factor.flow_id, factor.flow_version, direction),
                     factor.value,
                     source_method.method_id,
                 )?;
             }
-            factor_map.retain(|_, value| *value != 0.0);
             out.push(ImpactFactorSet {
                 impact_id: source_method.method_id,
                 method_version: source_method.method_version.clone(),
@@ -4126,7 +4354,6 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
                 impact_key: format!("method:{}", source_method.method_id),
                 impact_name: source_method.name.clone(),
                 unit: source_method.unit.clone(),
-                factors_by_flow: factor_map,
                 factors_by_flow_direction: directional_factor_map,
             });
         }
@@ -4140,7 +4367,6 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
     let mut out = Vec::with_capacity(method.rows.len());
     for row in &method.rows {
         let identity = &row.identity;
-        let mut factor_map: HashMap<(Uuid, String), f64> = HashMap::new();
         let mut directional_factor_map: HashMap<(Uuid, String, ExchangeDirection), f64> =
             HashMap::new();
         let mut default_keys = HashSet::new();
@@ -4182,14 +4408,7 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
                     identity.method_id,
                 )?;
             }
-            accumulate_finite_factor(
-                &mut factor_map,
-                (flow_id, version.to_owned()),
-                value,
-                identity.method_id,
-            )?;
         }
-        factor_map.retain(|_, value| value.abs() > f64::EPSILON);
 
         out.push(ImpactFactorSet {
             impact_id: identity.method_id,
@@ -4200,7 +4419,6 @@ fn load_impact_factor_sets(method: &MethodSelection) -> anyhow::Result<Vec<Impac
                 .unwrap_or_else(|| format!("LCIA Method {}", identity.method_id)),
             unit: lcia_method_metadata::result_unit(&row.json)
                 .unwrap_or_else(|| "unknown".to_owned()),
-            factors_by_flow: factor_map,
             factors_by_flow_direction: directional_factor_map,
         });
     }
@@ -4547,6 +4765,7 @@ fn sort_reference_port_candidates(
 fn eligible_balancing_process_indices(
     ports: Option<&Vec<ReferencePortCandidate>>,
     residual_coefficient: f64,
+    sign_mode: BalanceSignMode,
 ) -> Vec<i32> {
     let Some(ports) = ports else {
         return Vec::new();
@@ -4554,7 +4773,8 @@ fn eligible_balancing_process_indices(
     let mut processes = ports
         .iter()
         .filter_map(|candidate| {
-            (candidate.coefficient.signum() != residual_coefficient.signum())
+            sign_mode
+                .matches_reference_sign(residual_coefficient, candidate.coefficient)
                 .then_some(candidate.process_idx)
         })
         .collect::<Vec<_>>();
@@ -4961,6 +5181,7 @@ fn resolve_exchange_provider_with_hint(
     exchange: &ParsedExchange,
     candidate_ports: Option<&[ReferencePortCandidate]>,
     residual_coefficient: f64,
+    sign_mode: BalanceSignMode,
     process_meta: &[ProcessMeta],
     allow_explicit_provider_hints: bool,
 ) -> ExplicitProviderResolution {
@@ -5000,18 +5221,16 @@ fn resolve_exchange_provider_with_hint(
 
     let target_idx = matching_processes[0].process_idx;
     let exchange_flow_identity = flow_link_identity(exchange);
-    let has_opposite_sign_port = candidate_ports.is_some_and(|ports| {
+    let has_compatible_port = candidate_ports.is_some_and(|ports| {
         ports.iter().any(|candidate| {
             candidate.process_idx == target_idx
                 && candidate.flow_id == exchange_flow_identity.flow_id
                 && candidate.flow_version == exchange_flow_identity.flow_version
-                && candidate.coefficient.is_finite()
-                && candidate.coefficient != 0.0
-                && candidate.coefficient.signum() != residual_coefficient.signum()
+                && sign_mode.matches_reference_sign(residual_coefficient, candidate.coefficient)
         })
     });
 
-    if has_opposite_sign_port {
+    if has_compatible_port {
         ExplicitProviderResolution::Resolved(target_idx)
     } else {
         ExplicitProviderResolution::Failed(
@@ -5020,6 +5239,7 @@ fn resolve_exchange_provider_with_hint(
     }
 }
 
+#[cfg(test)]
 fn compile_signed_flow_balances(
     exchanges: &[ParsedExchange],
     flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
@@ -5029,9 +5249,10 @@ fn compile_signed_flow_balances(
     provider_rule: ProviderRule,
     provider_lineage: &ProviderLineageIndex,
 ) -> anyhow::Result<CompiledBalanceBatch> {
-    compile_signed_flow_balances_with_options(
+    compile_signed_flow_balances_with_source_types(
         exchanges,
         flow_space_by_identity,
+        None,
         reference_port_map,
         process_meta,
         compiled_processes,
@@ -5041,6 +5262,7 @@ fn compile_signed_flow_balances(
     )
 }
 
+#[cfg(test)]
 fn compile_signed_flow_balances_with_options(
     exchanges: &[ParsedExchange],
     flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
@@ -5051,25 +5273,54 @@ fn compile_signed_flow_balances_with_options(
     provider_lineage: &ProviderLineageIndex,
     allow_explicit_provider_hints: bool,
 ) -> anyhow::Result<CompiledBalanceBatch> {
+    compile_signed_flow_balances_with_source_types(
+        exchanges,
+        flow_space_by_identity,
+        None,
+        reference_port_map,
+        process_meta,
+        compiled_processes,
+        provider_rule,
+        provider_lineage,
+        allow_explicit_provider_hints,
+    )
+}
+
+fn compile_signed_flow_balances_with_source_types(
+    exchanges: &[ParsedExchange],
+    flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
+    source_flow_type_by_identity: Option<&HashMap<FlowLinkIdentity, CompiledSourceFlowType>>,
+    reference_port_map: &ReferencePortMap,
+    process_meta: &[ProcessMeta],
+    compiled_processes: &[CompiledProcess],
+    provider_rule: ProviderRule,
+    provider_lineage: &ProviderLineageIndex,
+    allow_explicit_provider_hints: bool,
+) -> anyhow::Result<CompiledBalanceBatch> {
     let mut batch = CompiledBalanceBatch::default();
-    for exchange in exchanges {
-        if flow_space_by_identity.get(&flow_link_identity(exchange))
-            != Some(&CompiledFlowSpace::Technosphere)
-        {
-            continue;
-        }
+    let merged_exchanges =
+        merge_net_technosphere_exchanges(exchanges, Some(flow_space_by_identity));
+    for exchange in &merged_exchanges {
         let Some(residual_coefficient) = nonzero_residual_coefficient(exchange) else {
             continue;
         };
+        let flow_identity = flow_link_identity(exchange);
+        let source_flow_type =
+            source_flow_type_by_identity.and_then(|map| map.get(&flow_identity).copied());
+        let sign_mode = technosphere_balance_sign_mode(exchange, source_flow_type);
         batch.matching_stats.input_edges_total += 1;
         batch.matching_stats.residual_edges_total += 1;
 
         let supply_region_anchor = supply_region_anchor_for_exchange(exchange, process_meta)?;
-        let candidate_ports = reference_port_map.get(&flow_link_identity(exchange));
+        let candidate_ports = reference_port_map.get(&flow_identity);
         let balancing_processes =
-            eligible_balancing_process_indices(candidate_ports, residual_coefficient);
-        let mut candidates =
-            compiled_balance_candidates(candidate_ports, process_meta, residual_coefficient)?;
+            eligible_balancing_process_indices(candidate_ports, residual_coefficient, sign_mode);
+        let mut candidates = compiled_balance_candidates(
+            candidate_ports,
+            process_meta,
+            residual_coefficient,
+            sign_mode,
+        )?;
         let candidate_count = i32::try_from(balancing_processes.len())
             .map_err(|_| anyhow::anyhow!("balance candidate count overflow"))?;
 
@@ -5085,6 +5336,7 @@ fn compile_signed_flow_balances_with_options(
             exchange,
             candidate_ports.map(Vec::as_slice),
             residual_coefficient,
+            sign_mode,
             process_meta,
             allow_explicit_provider_hints,
         ) {
@@ -5290,7 +5542,7 @@ fn compile_signed_flow_balances_with_options(
                 flow_id: exchange.flow_id,
                 flow_version: exchange.flow_version.clone(),
                 residual_coefficient,
-                required_reference_sign: -residual_coefficient.signum(),
+                required_reference_sign: sign_mode.required_reference_sign(residual_coefficient),
                 candidate_count: i32::try_from(total_candidates)
                     .map_err(|_| anyhow::anyhow!("reference candidate count overflow"))?,
                 opposite_sign_candidate_count: candidate_count,
@@ -5325,7 +5577,8 @@ fn compile_signed_flow_balances_with_options(
             .iter()
             .map(|(_, port)| *port)
             .collect::<Vec<_>>();
-        let balance = resolve_weighted_balance(residual_coefficient, &balance_inputs)?;
+        let balance =
+            resolve_weighted_balance_with_mode(residual_coefficient, &balance_inputs, sign_mode)?;
         batch.matching_stats.a_input_edges_written += 1;
         batch.matching_stats.a_balance_edges_written += 1;
 
@@ -5548,35 +5801,81 @@ async fn compile_scope_graph_from_source(
             (identity.clone(), kind)
         })
         .collect::<HashMap<_, _>>();
+    let mut observed_biosphere_directions_by_identity =
+        HashMap::<FlowLinkIdentity, BTreeSet<ExchangeDirection>>::new();
+    for exchange in &exchanges {
+        let identity = flow_link_identity(exchange);
+        if flow_space_by_identity.get(&identity) == Some(&CompiledFlowSpace::Biosphere)
+            && let Some(direction) = exchange.direction
+        {
+            observed_biosphere_directions_by_identity
+                .entry(identity)
+                .or_default()
+                .insert(direction);
+        }
+    }
     let mut candidate_flow_identities = flow_meta.by_identity.keys().cloned().collect::<Vec<_>>();
     candidate_flow_identities.sort_unstable();
     let mut flows = Vec::with_capacity(candidate_flow_identities.len());
-    let mut flow_idx_by_identity = HashMap::with_capacity(candidate_flow_identities.len());
-    let mut elementary_flow_idx = HashSet::new();
-    for (idx, identity) in candidate_flow_identities.iter().enumerate() {
-        let flow_index = i32::try_from(idx).map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
+    let mut biosphere_flow_idx_by_axis = HashMap::<BiosphereFlowAxisKey, i32>::new();
+    for identity in &candidate_flow_identities {
         let source_type = source_flow_type_by_identity
             .get(identity)
             .copied()
             .unwrap_or_default();
         let space = flow_space_for_source_type(source_type);
-        let kind = if source_type == CompiledSourceFlowType::Elementary {
-            CompiledFlowKind::Elementary
-        } else {
-            CompiledFlowKind::Product
-        };
         if space == CompiledFlowSpace::Biosphere {
-            elementary_flow_idx.insert(flow_index);
+            if let Some(directions) = observed_biosphere_directions_by_identity.get(identity) {
+                for &direction in directions {
+                    let flow_index = i32::try_from(flows.len())
+                        .map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
+                    biosphere_flow_idx_by_axis.insert(
+                        BiosphereFlowAxisKey::new(
+                            identity.flow_id,
+                            identity.flow_version.clone(),
+                            direction,
+                        ),
+                        flow_index,
+                    );
+                    flows.push(CompiledFlow {
+                        flow_idx: flow_index,
+                        flow_id: identity.flow_id,
+                        flow_version: identity.flow_version.clone(),
+                        direction: Some(compiled_exchange_direction(direction)),
+                        kind: CompiledFlowKind::Elementary,
+                        space,
+                        source_type,
+                    });
+                }
+            } else {
+                // Biosphere flow referenced only by exchanges with missing/unsupported direction:
+                // keep the flow record without assigning a directed biosphere axis key so
+                // coverage/readiness observes unsupported_direction without mischaracterizing it.
+                let flow_index =
+                    i32::try_from(flows.len()).map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
+                flows.push(CompiledFlow {
+                    flow_idx: flow_index,
+                    flow_id: identity.flow_id,
+                    flow_version: identity.flow_version.clone(),
+                    direction: None,
+                    kind: CompiledFlowKind::Elementary,
+                    space,
+                    source_type,
+                });
+            }
+        } else {
+            let flow_index =
+                i32::try_from(flows.len()).map_err(|_| anyhow::anyhow!("flow idx overflow"))?;
+            flows.push(CompiledFlow {
+                flow_idx: flow_index,
+                flow_id: identity.flow_id,
+                flow_version: identity.flow_version.clone(),
+                direction: None,
+                kind: CompiledFlowKind::Product,
+                space,
+                source_type,
+            });
         }
-        flow_idx_by_identity.insert(identity.clone(), flow_index);
-        flows.push(CompiledFlow {
-            flow_idx: flow_index,
-            flow_id: identity.flow_id,
-            flow_version: identity.flow_version.clone(),
-            kind,
-            space,
-            source_type,
-        });
     }
     validate_quantitative_references(&exchanges, &process_meta, &flow_space_by_identity)?;
 
@@ -5601,10 +5900,12 @@ async fn compile_scope_graph_from_source(
 
     let mut biosphere_edges = Vec::<CompiledBiosphereEdge>::new();
     for exchange in &exchanges {
-        if let Some(flow_idx) = flow_idx_by_identity
-            .get(&flow_link_identity(exchange))
-            .copied()
-            && elementary_flow_idx.contains(&flow_idx)
+        let Some(direction) = exchange.direction else {
+            continue;
+        };
+        let axis_key =
+            BiosphereFlowAxisKey::new(exchange.flow_id, exchange.flow_version.clone(), direction);
+        if let Some(&flow_idx) = biosphere_flow_idx_by_axis.get(&axis_key)
             && let Some(amount) = exchange.amount
         {
             let value = biosphere_gross_value(amount);
@@ -5628,14 +5929,16 @@ async fn compile_scope_graph_from_source(
         }
     }
 
-    let balance_batch = compile_signed_flow_balances(
+    let balance_batch = compile_signed_flow_balances_with_source_types(
         &exchanges,
         &flow_space_by_identity,
+        Some(&source_flow_type_by_identity),
         &reference_port_map,
         &process_meta,
         &compiled_processes,
         provider_rule,
         provider_lineage,
+        false,
     )?;
     let provider_decisions = balance_batch.decisions;
     let technosphere_edges = balance_batch.technosphere_edges;
@@ -5646,24 +5949,12 @@ async fn compile_scope_graph_from_source(
     let lcia_exchange_observations = exchanges
         .iter()
         .filter_map(|exchange| {
-            lcia_exchange_observation_for_attributed_exchange(
-                exchange,
-                &flow_idx_by_identity,
-                &elementary_flow_idx,
-            )
+            lcia_exchange_observation_for_attributed_exchange(exchange, &flow_space_by_identity)
         })
         .collect::<Vec<_>>();
-    let biosphere_flows = flows
-        .iter()
-        .filter(|flow| flow.space == CompiledFlowSpace::Biosphere)
-        .map(|flow| flow_link_identity_from_parts(flow.flow_id, &flow.flow_version))
-        .collect::<BTreeSet<_>>();
-    let active_lcia_factors = select_active_lcia_factors(
-        impact_factor_sets,
-        &biosphere_flows,
-        &lcia_exchange_observations,
-        directional_lcia,
-    );
+    let biosphere_axes = biosphere_axis_keys_from_flows(&flows);
+    let active_lcia_factors =
+        select_active_lcia_factors(impact_factor_sets, &biosphere_axes, directional_lcia);
     let (source_datasets, source_reference_provenance) = build_frozen_source_datasets(
         source,
         &processes,
@@ -5722,11 +6013,12 @@ async fn compile_scope_graph_from_source(
 
 fn lcia_exchange_observation_for_attributed_exchange(
     exchange: &ParsedExchange,
-    flow_idx_by_identity: &HashMap<FlowLinkIdentity, i32>,
-    elementary_flow_idx: &HashSet<i32>,
+    flow_space_by_identity: &HashMap<FlowLinkIdentity, CompiledFlowSpace>,
 ) -> Option<LciaExchangeObservation> {
-    let flow_idx = flow_idx_by_identity.get(&flow_link_identity(exchange))?;
-    if !elementary_flow_idx.contains(flow_idx) || exchange.amount == Some(0.0) {
+    if flow_space_by_identity.get(&flow_link_identity(exchange))
+        != Some(&CompiledFlowSpace::Biosphere)
+        || exchange.amount == Some(0.0)
+    {
         return None;
     }
     Some(LciaExchangeObservation {
@@ -5902,45 +6194,22 @@ fn compiled_exchange_direction(direction: ExchangeDirection) -> CompiledExchange
 
 fn select_active_lcia_factors(
     impact_factor_sets: &[ImpactFactorSet],
-    biosphere_flows: &BTreeSet<FlowLinkIdentity>,
-    observations: &[LciaExchangeObservation],
-    directional_lcia: bool,
+    biosphere_axes: &BTreeSet<BiosphereFlowAxisKey>,
+    preserve_sub_epsilon_values: bool,
 ) -> ActiveLciaFactorSelection {
-    let direction_by_flow = if directional_lcia {
-        unique_supported_direction_by_flow(observations)
-    } else {
-        HashMap::new()
-    };
     let mut selection = ActiveLciaFactorSelection {
         factors_by_impact: Vec::with_capacity(impact_factor_sets.len()),
         active_flow_versions: BTreeSet::new(),
-        direction_by_flow,
     };
     for impact in impact_factor_sets {
         let mut active = BTreeMap::new();
-        for identity in biosphere_flows {
-            let value = if directional_lcia {
-                selection
-                    .direction_by_flow
-                    .get(&identity.flow_id)
-                    .copied()
-                    .flatten()
-                    .and_then(|direction| {
-                        impact.factors_by_flow_direction.get(&(
-                            identity.flow_id,
-                            identity.flow_version.clone(),
-                            direction,
-                        ))
-                    })
-            } else {
-                impact
-                    .factors_by_flow
-                    .get(&(identity.flow_id, identity.flow_version.clone()))
-            };
-            if let Some(value) =
-                value.filter(|value| retain_sparse_value(**value, directional_lcia))
+        for axis in biosphere_axes {
+            if let Some(value) = impact
+                .factors_by_flow_direction
+                .get(&(axis.flow_id, axis.flow_version.clone(), axis.direction))
+                .filter(|value| retain_sparse_value(**value, preserve_sub_epsilon_values))
             {
-                active.insert(identity.clone(), *value);
+                active.insert(axis.clone(), *value);
             }
         }
         selection.active_flow_versions.extend(
@@ -5965,17 +6234,9 @@ fn assemble_sparse_payload(
     lcia_exchange_observations: &[LciaExchangeObservation],
     directional_lcia: bool,
 ) -> anyhow::Result<BuildOutput> {
-    let active_lcia_factors = select_active_lcia_factors(
-        impact_factor_sets,
-        &compiled_graph
-            .flows
-            .iter()
-            .filter(|flow| flow.space == CompiledFlowSpace::Biosphere)
-            .map(|flow| flow_link_identity_from_parts(flow.flow_id, &flow.flow_version))
-            .collect(),
-        lcia_exchange_observations,
-        directional_lcia,
-    );
+    let biosphere_axes = biosphere_axis_keys_from_flows(&compiled_graph.flows);
+    let active_lcia_factors =
+        select_active_lcia_factors(impact_factor_sets, &biosphere_axes, directional_lcia);
     assemble_sparse_payload_with_selection(
         snapshot_id,
         method,
@@ -6011,11 +6272,17 @@ fn assemble_sparse_payload_with_selection(
         .map_err(|_| anyhow::anyhow!("process overflow"))?;
     let flow_count =
         i32::try_from(compiled_graph.flows.len()).map_err(|_| anyhow::anyhow!("flow overflow"))?;
-    let mut flow_indices_by_identity = HashMap::<FlowLinkIdentity, i32>::new();
+    let mut flow_indices_by_axis = HashMap::<BiosphereFlowAxisKey, i32>::new();
     for flow in &compiled_graph.flows {
-        if flow.space == CompiledFlowSpace::Biosphere {
-            flow_indices_by_identity.insert(
-                flow_link_identity_from_parts(flow.flow_id, &flow.flow_version),
+        if flow.space == CompiledFlowSpace::Biosphere
+            && let Some(direction) = flow.direction
+        {
+            flow_indices_by_axis.insert(
+                BiosphereFlowAxisKey::new(
+                    flow.flow_id,
+                    flow.flow_version.clone(),
+                    exchange_direction_from_compiled(direction),
+                ),
                 flow.flow_idx,
             );
         }
@@ -6100,7 +6367,6 @@ fn assemble_sparse_payload_with_selection(
         biosphere_entries.push(SparseTriplet { row, col, value });
     }
 
-    let direction_by_flow = &active_lcia_factors.direction_by_flow;
     let mut characterization_factors = Vec::new();
     if has_lcia {
         for (impact_idx, impact) in impact_factor_sets.iter().enumerate() {
@@ -6111,8 +6377,8 @@ fn assemble_sparse_payload_with_selection(
                 .factors_by_impact
                 .get(impact_idx)
                 .ok_or_else(|| anyhow::anyhow!("active LCIA factor axis omitted impact index"))?;
-            for (identity, cf_value) in factors {
-                if let Some(flow_idx) = flow_indices_by_identity.get(identity) {
+            for (axis, cf_value) in factors {
+                if let Some(flow_idx) = flow_indices_by_axis.get(axis) {
                     accumulate_finite_factor(&mut c_map, *flow_idx, *cf_value, impact.impact_id)?;
                 }
             }
@@ -6279,6 +6545,20 @@ fn assemble_sparse_payload_with_selection(
         impact_map,
         calculation_evidence: None,
     };
+    let lcia_factor_coverage = directional_lcia
+        .then(|| build_lcia_factor_coverage(lcia_exchange_observations, impact_factor_sets, None))
+        .transpose()?;
+    let readiness_lcia_coverage = if let Some(coverage) = &lcia_factor_coverage {
+        Some(coverage.counts.clone())
+    } else if has_lcia && !impact_factor_sets.is_empty() && !lcia_exchange_observations.is_empty() {
+        Some(
+            build_lcia_factor_coverage(lcia_exchange_observations, impact_factor_sets, None)?
+                .counts,
+        )
+    } else {
+        None
+    };
+
     let readiness = verify_matrix_readiness(&MatrixReadinessInput {
         schema_version: "matrix_readiness_input.v2".to_owned(),
         snapshot_id: Some(snapshot_id),
@@ -6286,18 +6566,9 @@ fn assemble_sparse_payload_with_selection(
         coverage: coverage.clone(),
         payload: data.clone(),
         compiled_graph: Some(compiled_graph.clone()),
+        lcia_factor_coverage: readiness_lcia_coverage,
         policy: readiness_policy,
     });
-
-    let lcia_factor_coverage = directional_lcia
-        .then(|| {
-            build_lcia_factor_coverage(
-                lcia_exchange_observations,
-                impact_factor_sets,
-                direction_by_flow,
-            )
-        })
-        .transpose()?;
 
     Ok(BuildOutput {
         data,
@@ -6372,11 +6643,13 @@ fn adapt_legacy_replay_factor_versions(
 fn lcia_gap_reason(
     observation: &LciaExchangeObservation,
     method: &ImpactFactorSet,
-    direction_by_flow: &HashMap<Uuid, Option<ExchangeDirection>>,
+    legacy_direction_by_flow: Option<&HashMap<Uuid, Option<ExchangeDirection>>>,
 ) -> Option<&'static str> {
     if observation.direction.is_none() {
         Some("unsupported_exchange_direction")
-    } else if direction_by_flow.get(&observation.flow_id) == Some(&None) {
+    } else if legacy_direction_by_flow
+        .is_some_and(|directions| directions.get(&observation.flow_id) == Some(&None))
+    {
         Some("ambiguous_elementary_flow_direction_axis")
     } else if observation.amount.is_none_or(|value| !value.is_finite()) {
         Some("invalid_exchange_amount")
@@ -6396,9 +6669,11 @@ fn lcia_gap_reason(
 fn build_lcia_factor_coverage(
     observations: &[LciaExchangeObservation],
     impact_factor_sets: &[ImpactFactorSet],
-    direction_by_flow: &HashMap<Uuid, Option<ExchangeDirection>>,
+    legacy_direction_by_flow: Option<&HashMap<Uuid, Option<ExchangeDirection>>>,
 ) -> anyhow::Result<LciaFactorCoverageBuild> {
-    // Matching depends on a unique flow/direction and amount validity, never exchange identity.
+    // Matching depends on exact (flow_id, flow_version, direction) and amount validity, never
+    // exchange identity. `legacy_direction_by_flow` is only supplied when replaying historical
+    // undirected biosphere snapshots whose release evidence lacks `biosphere_axis_policy`.
     let mut groups = HashMap::new();
     for observation in observations {
         let key = (
@@ -6420,7 +6695,7 @@ fn build_lcia_factor_coverage(
     for method in methods {
         let mut method_counts = LciaFactorCoverageCounts::default();
         for (observation, multiplicity) in groups.values() {
-            let count = match lcia_gap_reason(observation, method, direction_by_flow) {
+            let count = match lcia_gap_reason(observation, method, legacy_direction_by_flow) {
                 None => &mut method_counts.matched,
                 Some("invalid_exchange_amount") => &mut method_counts.invalid,
                 Some("no_lcia_factor_for_flow_direction") => &mut method_counts.unmatched,
@@ -6467,9 +6742,9 @@ fn build_lcia_factor_coverage(
 fn visit_lcia_gaps(
     observations: &[LciaExchangeObservation],
     methods: &[ImpactFactorSet],
+    legacy_direction_by_flow: Option<&HashMap<Uuid, Option<ExchangeDirection>>>,
     mut visit: impl FnMut(LciaUncharacterizedRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
-    let directions = unique_supported_direction_by_flow(observations);
     let mut sorted = observations.iter().collect::<Vec<_>>();
     sorted.sort_by(|a, b| {
         a.flow_id
@@ -6482,7 +6757,7 @@ fn visit_lcia_gaps(
     let mut count = 0;
     for method in methods {
         for observation in &sorted {
-            if let Some(reason) = lcia_gap_reason(observation, method, &directions) {
+            if let Some(reason) = lcia_gap_reason(observation, method, legacy_direction_by_flow) {
                 visit(LciaUncharacterizedRecord {
                     method_id: method.impact_id,
                     method_version: method.method_version.clone(),
@@ -7000,6 +7275,7 @@ fn compiled_balance_candidates(
     ports: Option<&Vec<ReferencePortCandidate>>,
     process_meta: &[ProcessMeta],
     residual_coefficient: f64,
+    sign_mode: BalanceSignMode,
 ) -> anyhow::Result<Vec<CompiledProviderCandidate>> {
     let Some(ports) = ports else {
         return Ok(Vec::new());
@@ -7010,7 +7286,22 @@ fn compiled_balance_candidates(
             let meta = process_meta_for_idx(process_meta, port.process_idx).ok_or_else(|| {
                 anyhow::anyhow!("missing balancing process meta idx={}", port.process_idx)
             })?;
-            let is_eligible = port.coefficient.signum() != residual_coefficient.signum();
+            let is_eligible =
+                sign_mode.matches_reference_sign(residual_coefficient, port.coefficient);
+            let eligibility = match (sign_mode, is_eligible) {
+                (BalanceSignMode::OppositeSignOnly, true) => {
+                    CompiledProviderCandidateEligibility::AcceptedOppositeSignReference
+                }
+                (BalanceSignMode::OppositeSignOnly, false) => {
+                    CompiledProviderCandidateEligibility::RejectedSameSignReference
+                }
+                (BalanceSignMode::AvoidedBurdenSameSign, true) => {
+                    CompiledProviderCandidateEligibility::AcceptedAvoidedBurdenReference
+                }
+                (BalanceSignMode::AvoidedBurdenSameSign, false) => {
+                    CompiledProviderCandidateEligibility::RejectedOppositeSignAvoidedBurdenReference
+                }
+            };
             Ok(CompiledProviderCandidate {
                 provider_idx: port.process_idx,
                 provider_id: meta.process_id,
@@ -7021,11 +7312,7 @@ fn compiled_balance_candidates(
                 output_exchange_is_reference: true,
                 output_normalized_amount: Some(port.raw_amount),
                 output_allocation_state: compiled_allocation_state(port.allocation_state),
-                eligibility: if is_eligible {
-                    CompiledProviderCandidateEligibility::AcceptedOppositeSignReference
-                } else {
-                    CompiledProviderCandidateEligibility::RejectedSameSignReference
-                },
+                eligibility,
                 process_name: meta.process_name.clone(),
                 location: meta.location.clone(),
                 reference_year: meta.reference_year,
@@ -7574,6 +7861,12 @@ fn provider_candidate_eligibility_label(
         CompiledProviderCandidateEligibility::RejectedSameSignReference => {
             "rejected_same_sign_reference"
         }
+        CompiledProviderCandidateEligibility::AcceptedAvoidedBurdenReference => {
+            "accepted_avoided_burden_reference"
+        }
+        CompiledProviderCandidateEligibility::RejectedOppositeSignAvoidedBurdenReference => {
+            "rejected_opposite_sign_avoided_burden_reference"
+        }
     }
 }
 
@@ -7745,6 +8038,12 @@ fn resolve_process_selection_with_options(
     }
 
     let processes = candidate_processes;
+    let source_flow_type_by_identity = resolved_flow_meta.map(|meta| {
+        meta.by_identity
+            .iter()
+            .map(|(identity, row)| (identity.clone(), classify_source_flow_type(&row.json)))
+            .collect::<HashMap<_, _>>()
+    });
     let mut process_meta = Vec::with_capacity(processes.len());
     let mut residual_exchanges_by_idx = Vec::<Vec<ParsedExchange>>::with_capacity(processes.len());
     let mut reference_port_map: ReferencePortMap = HashMap::new();
@@ -7807,18 +8106,10 @@ fn resolve_process_selection_with_options(
             }
         }
         process_meta.push(meta);
-        residual_exchanges_by_idx.push(
-            exchanges
-                .into_iter()
-                .filter(|exchange| {
-                    !exchange.is_reference_exchange
-                        && flow_space_by_identity.is_none_or(|spaces| {
-                            spaces.get(&flow_link_identity(exchange))
-                                == Some(&CompiledFlowSpace::Technosphere)
-                        })
-                })
-                .collect(),
-        );
+        residual_exchanges_by_idx.push(merge_net_technosphere_exchanges(
+            &exchanges,
+            flow_space_by_identity,
+        ));
     }
 
     for ports in reference_port_map.values_mut() {
@@ -7859,19 +8150,28 @@ fn resolve_process_selection_with_options(
             let Some(residual_coefficient) = nonzero_residual_coefficient(exchange) else {
                 continue;
             };
-            let reference_ports = reference_port_map.get(&flow_link_identity(exchange));
+            let flow_identity = flow_link_identity(exchange);
+            let source_flow_type = source_flow_type_by_identity
+                .as_ref()
+                .and_then(|map| map.get(&flow_identity).copied());
+            let sign_mode = technosphere_balance_sign_mode(exchange, source_flow_type);
+            let reference_ports = reference_port_map.get(&flow_identity);
             let next_indices = match resolve_exchange_provider_with_hint(
                 exchange,
                 reference_ports.map(Vec::as_slice),
                 residual_coefficient,
+                sign_mode,
                 &process_meta,
                 allow_explicit_provider_hints,
             ) {
                 ExplicitProviderResolution::Resolved(provider_idx) => vec![provider_idx],
                 ExplicitProviderResolution::Failed(_) => Vec::new(),
                 ExplicitProviderResolution::NotApplicable => {
-                    let providers =
-                        eligible_balancing_process_indices(reference_ports, residual_coefficient);
+                    let providers = eligible_balancing_process_indices(
+                        reference_ports,
+                        residual_coefficient,
+                        sign_mode,
+                    );
                     let providers = apply_provider_lineage_gate(
                         provider_rule,
                         &providers,
@@ -13185,6 +13485,7 @@ mod tests {
                     flow_idx: 0,
                     flow_id,
                     flow_version: "01.00.000".to_owned(),
+                    direction: None,
                     kind: CompiledFlowKind::Product,
                     space: CompiledFlowSpace::Technosphere,
                     source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Product,
@@ -13193,6 +13494,7 @@ mod tests {
                     flow_idx: 1,
                     flow_id: target_output_flow_id,
                     flow_version: "01.00.000".to_owned(),
+                    direction: None,
                     kind: CompiledFlowKind::Product,
                     space: CompiledFlowSpace::Technosphere,
                     source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Product,
@@ -13320,6 +13622,7 @@ mod tests {
                 flow_idx: 0,
                 flow_id,
                 flow_version: "01.00.000".to_owned(),
+                direction: Some(solver_worker::compiled_graph::CompiledExchangeDirection::Output),
                 kind: CompiledFlowKind::Elementary,
                 space: CompiledFlowSpace::Biosphere,
                 source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Elementary,
@@ -13356,7 +13659,6 @@ mod tests {
             impact_key: format!("method:{method_id}"),
             impact_name: "Tiny factor method".to_owned(),
             unit: "kg".to_owned(),
-            factors_by_flow: HashMap::from([((flow_id, "01.00.000".to_owned()), tiny_factor)]),
             factors_by_flow_direction: HashMap::from([(
                 (flow_id, "01.00.000".to_owned(), ExchangeDirection::Output),
                 tiny_factor,
@@ -13423,6 +13725,14 @@ mod tests {
         assert_eq!(factor_coverage.counts.matched, 1);
         assert_eq!(factor_coverage.counts.invalid, 1);
         assert_eq!(factor_coverage.record_count, 1);
+        assert_eq!(built.readiness.status, ReadinessStatus::Failed);
+        assert!(
+            built
+                .readiness
+                .blockers
+                .iter()
+                .any(|item| { item.code == "lcia_factor_coverage_invalid_amount" })
+        );
     }
 
     #[test]
@@ -13450,6 +13760,9 @@ mod tests {
                     flow_idx: i32::try_from(index).expect("flow index"),
                     flow_id,
                     flow_version: version.to_owned(),
+                    direction: Some(
+                        solver_worker::compiled_graph::CompiledExchangeDirection::Output,
+                    ),
                     kind: CompiledFlowKind::Elementary,
                     space: CompiledFlowSpace::Biosphere,
                     source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Elementary,
@@ -13487,7 +13800,6 @@ mod tests {
             impact_key: format!("method:{method_id}"),
             impact_name: "exact-version factor".to_owned(),
             unit: "kg".to_owned(),
-            factors_by_flow: HashMap::from([((flow_id, "01.00.000".to_owned()), 3.0)]),
             factors_by_flow_direction: HashMap::from([(
                 (flow_id, "01.00.000".to_owned(), ExchangeDirection::Output),
                 3.0,
@@ -17304,12 +17616,7 @@ mod tests {
                 amount: None,
             },
         ];
-        let coverage = build_lcia_factor_coverage(
-            &observations,
-            &factors,
-            &unique_supported_direction_by_flow(&observations),
-        )
-        .unwrap();
+        let coverage = build_lcia_factor_coverage(&observations, &factors, None).unwrap();
         assert_eq!(coverage.record_count, 50);
         let snapshot_id = Uuid::new_v4();
         let source_link = super::SnapshotLinkedArtifact {
@@ -17466,7 +17773,6 @@ mod tests {
                 impact_key: String::new(),
                 impact_name: String::new(),
                 unit: String::new(),
-                factors_by_flow: HashMap::new(),
                 // Explicit zero is still an existing factor, unlike an absent key.
                 factors_by_flow_direction: HashMap::from([(
                     (flow, "01.00.000".to_owned(), ExchangeDirection::Output),
@@ -17476,14 +17782,13 @@ mod tests {
             .collect::<Vec<_>>();
         let saved = serde_json::to_vec(&observations).unwrap();
         let restored = serde_json::from_slice::<Vec<LciaExchangeObservation>>(&saved).unwrap();
-        let directions = unique_supported_direction_by_flow(&restored);
-        let coverage = build_lcia_factor_coverage(&restored, &factors, &directions).unwrap();
+        let coverage = build_lcia_factor_coverage(&restored, &factors, None).unwrap();
         assert_eq!(coverage.counts.matched, 500_000);
         assert_eq!(coverage.counts.invalid, 25);
         assert_eq!(coverage.counts.unsupported_direction, 25);
         assert_eq!(coverage.observations.len(), observations.len());
         let mut reasons = HashMap::new();
-        let count = super::visit_lcia_gaps(&restored, &factors, |record| {
+        let count = super::visit_lcia_gaps(&restored, &factors, None, |record| {
             assert_eq!(record.exchange_id, "process:version:0");
             *reasons.entry(record.reason).or_insert(0) += 1;
             Ok(())
@@ -17492,7 +17797,7 @@ mod tests {
         assert_eq!(count, coverage.record_count);
         assert_eq!(reasons["invalid_exchange_amount"], 25);
         assert_eq!(reasons["unsupported_exchange_direction"], 25);
-        let one = build_lcia_factor_coverage(&restored, &factors[..1], &directions).unwrap();
+        let one = build_lcia_factor_coverage(&restored, &factors[..1], None).unwrap();
         assert_eq!(serde_json::to_vec(&one.observations).unwrap(), saved);
         assert_eq!(serde_json::to_vec(&coverage.observations).unwrap(), saved);
     }
@@ -17507,7 +17812,6 @@ mod tests {
             impact_key: "method:test".to_owned(),
             impact_name: "Test".to_owned(),
             unit: "kg".to_owned(),
-            factors_by_flow: HashMap::from([((flow_id, "01.00.000".to_owned()), 1.0)]),
             factors_by_flow_direction: HashMap::from([(
                 (flow_id, "01.00.000".to_owned(), ExchangeDirection::Output),
                 1.0,
@@ -17521,21 +17825,19 @@ mod tests {
             exchange_id: "exchange-1".to_owned(),
             amount: Some(2.0),
         }];
-        let directions = unique_supported_direction_by_flow(&observations);
-        let coverage =
-            build_lcia_factor_coverage(&observations, &factors, &directions).expect("coverage");
+        let coverage = build_lcia_factor_coverage(&observations, &factors, None).expect("coverage");
         assert_eq!(coverage.counts.matched, 0);
         assert_eq!(coverage.counts.unmatched, 1);
         let mut records = Vec::new();
-        super::visit_lcia_gaps(&observations, &factors, |record| {
+        super::visit_lcia_gaps(&observations, &factors, None, |record| {
             records.push(record);
             Ok(())
         })
         .expect("replay");
         assert_eq!(records[0].reason, "no_lcia_factor_for_flow_direction");
 
-        let mut ambiguous = observations;
-        ambiguous.push(LciaExchangeObservation {
+        let mut bidirectional = observations;
+        bidirectional.push(LciaExchangeObservation {
             flow_id,
             flow_version: "01.00.000".to_owned(),
             direction: Some(ExchangeDirection::Output),
@@ -17543,11 +17845,22 @@ mod tests {
             exchange_id: "exchange-2".to_owned(),
             amount: Some(1.0),
         });
-        let directions = unique_supported_direction_by_flow(&ambiguous);
-        let coverage = build_lcia_factor_coverage(&ambiguous, &factors, &directions)
-            .expect("ambiguous coverage");
-        assert_eq!(coverage.counts.unsupported_direction, 2);
-        assert_eq!(coverage.record_count, 2);
+        // Current directional biosphere axis evaluates Input and Output independently:
+        // Output matches the Output CF and Input is unmatched, with zero unsupported_direction.
+        let directional_coverage =
+            build_lcia_factor_coverage(&bidirectional, &factors, None).expect("directional");
+        assert_eq!(directional_coverage.counts.matched, 1);
+        assert_eq!(directional_coverage.counts.unmatched, 1);
+        assert_eq!(directional_coverage.counts.unsupported_direction, 0);
+        assert_eq!(directional_coverage.record_count, 1);
+
+        // Historical replay of pre-C-01 snapshots retains legacy ambiguity accounting.
+        let legacy_directions = unique_supported_direction_by_flow(&bidirectional);
+        let legacy_coverage =
+            build_lcia_factor_coverage(&bidirectional, &factors, Some(&legacy_directions))
+                .expect("legacy replay coverage");
+        assert_eq!(legacy_coverage.counts.unsupported_direction, 2);
+        assert_eq!(legacy_coverage.record_count, 2);
     }
 
     #[test]
@@ -17582,29 +17895,22 @@ mod tests {
             parsed_exchange(ExchangeDirection::Input, Some(2.0), "nonzero-input"),
             parsed_exchange(ExchangeDirection::Output, Some(0.0), "sparse-zero-output"),
         ];
-        let flow_idx_by_identity = HashMap::from([(
+        let flow_space_by_identity = HashMap::from([(
             super::flow_link_identity_from_parts(flow_id, "01.00.000"),
-            0,
+            CompiledFlowSpace::Biosphere,
         )]);
-        let elementary_flow_idx = HashSet::from([0]);
         let observations = exchanges
             .iter()
             .filter_map(|exchange| {
                 super::lcia_exchange_observation_for_attributed_exchange(
                     exchange,
-                    &flow_idx_by_identity,
-                    &elementary_flow_idx,
+                    &flow_space_by_identity,
                 )
             })
             .collect::<Vec<_>>();
 
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].direction, Some(ExchangeDirection::Input));
-        let directions = unique_supported_direction_by_flow(&observations);
-        assert_eq!(
-            directions.get(&flow_id),
-            Some(&Some(ExchangeDirection::Input))
-        );
 
         let factors = vec![ImpactFactorSet {
             impact_id: Uuid::new_v4(),
@@ -17613,14 +17919,12 @@ mod tests {
             impact_key: "method:input".to_owned(),
             impact_name: "Input direction".to_owned(),
             unit: "kg".to_owned(),
-            factors_by_flow: HashMap::from([((flow_id, "01.00.000".to_owned()), 1.0)]),
             factors_by_flow_direction: HashMap::from([(
                 (flow_id, "01.00.000".to_owned(), ExchangeDirection::Input),
                 1.0,
             )]),
         }];
-        let coverage =
-            build_lcia_factor_coverage(&observations, &factors, &directions).expect("coverage");
+        let coverage = build_lcia_factor_coverage(&observations, &factors, None).expect("coverage");
         assert_eq!(coverage.counts.matched, 1);
         assert_eq!(coverage.counts.unmatched, 0);
         assert_eq!(coverage.counts.unsupported_direction, 0);
@@ -17631,8 +17935,7 @@ mod tests {
         assert!(
             super::lcia_exchange_observation_for_attributed_exchange(
                 &invalid_amount,
-                &flow_idx_by_identity,
-                &elementary_flow_idx,
+                &flow_space_by_identity,
             )
             .is_some()
         );
@@ -17652,7 +17955,6 @@ mod tests {
                 impact_key: "method:b".to_owned(),
                 impact_name: "B".to_owned(),
                 unit: "kg".to_owned(),
-                factors_by_flow: HashMap::from([((flow_b, "01.00.000".to_owned()), 2.0)]),
                 factors_by_flow_direction: HashMap::from([(
                     (flow_b, "01.00.000".to_owned(), ExchangeDirection::Output),
                     2.0,
@@ -17665,7 +17967,6 @@ mod tests {
                 impact_key: "method:a".to_owned(),
                 impact_name: "A".to_owned(),
                 unit: "kg".to_owned(),
-                factors_by_flow: HashMap::from([((flow_a, "01.00.000".to_owned()), 1.0)]),
                 factors_by_flow_direction: HashMap::from([(
                     (flow_a, "01.00.000".to_owned(), ExchangeDirection::Output),
                     1.0,
@@ -17683,9 +17984,7 @@ mod tests {
                 amount: Some(1.0),
             })
             .collect::<Vec<_>>();
-        let directions = unique_supported_direction_by_flow(&observations);
-        let coverage =
-            build_lcia_factor_coverage(&observations, &factors, &directions).expect("coverage");
+        let coverage = build_lcia_factor_coverage(&observations, &factors, None).expect("coverage");
         assert_eq!(coverage.counts.matched, 2);
         assert_eq!(coverage.counts.unmatched, 2);
         assert_eq!(coverage.record_count, 2);
@@ -17694,7 +17993,7 @@ mod tests {
         assert_eq!(coverage.by_method[0].counts.unmatched, 1);
         assert_eq!(coverage.by_method[1].method_id, method_b);
         let mut records = Vec::new();
-        super::visit_lcia_gaps(&observations, &factors, |record| {
+        super::visit_lcia_gaps(&observations, &factors, None, |record| {
             records.push(serde_json::to_value(record)?);
             Ok(())
         })
@@ -17979,6 +18278,7 @@ mod tests {
             flow_idx: 0,
             flow_id: exchanges[4].flow_id,
             flow_version: exchanges[4].flow_version.clone(),
+            direction: Some(solver_worker::compiled_graph::CompiledExchangeDirection::Output),
             kind: CompiledFlowKind::Elementary,
             space: CompiledFlowSpace::Biosphere,
             source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Elementary,
@@ -18342,10 +18642,6 @@ mod tests {
             impact_key: "impact".to_owned(),
             impact_name: "Impact".to_owned(),
             unit: "kg".to_owned(),
-            factors_by_flow: HashMap::from([
-                ((active_flow, "01.00.000".to_owned()), 2.0),
-                ((unrelated_flow, "01.00.000".to_owned()), 99.0),
-            ]),
             factors_by_flow_direction: HashMap::from([
                 (
                     (
@@ -18365,35 +18661,21 @@ mod tests {
                 ),
             ]),
         };
-        let observations = vec![LciaExchangeObservation {
-            flow_id: active_flow,
-            flow_version: "01.00.000".to_owned(),
-            direction: Some(ExchangeDirection::Output),
-            direction_label: "output".to_owned(),
-            exchange_id: "1".to_owned(),
-            amount: Some(1.0),
-        }];
 
-        for directional in [false, true] {
+        let axis =
+            super::BiosphereFlowAxisKey::new(active_flow, "01.00.000", ExchangeDirection::Output);
+        for preserve_sub_epsilon in [false, true] {
             let selected = select_active_lcia_factors(
                 std::slice::from_ref(&impact),
-                &BTreeSet::from([super::flow_link_identity_from_parts(
-                    active_flow,
-                    "01.00.000",
-                )]),
-                &observations,
-                directional,
+                &BTreeSet::from([axis.clone()]),
+                preserve_sub_epsilon,
             );
             assert_eq!(
                 selected.active_flow_versions,
                 BTreeSet::from([(active_flow, "01.00.000".to_owned())])
             );
             assert_eq!(selected.factors_by_impact[0].len(), 1);
-            assert_close(
-                selected.factors_by_impact[0]
-                    [&super::flow_link_identity_from_parts(active_flow, "01.00.000")],
-                2.0,
-            );
+            assert_close(selected.factors_by_impact[0][&axis], 2.0);
         }
     }
 
@@ -18911,12 +19193,6 @@ mod tests {
         };
         let impacts = load_impact_factor_sets(&method).expect("load method");
         assert_eq!(
-            impacts[0]
-                .factors_by_flow
-                .get(&(flow_id, "01.00.000".to_owned())),
-            Some(&2.5)
-        );
-        assert_eq!(
             impacts[0].factors_by_flow_direction.get(&(
                 flow_id,
                 "01.00.000".to_owned(),
@@ -19253,11 +19529,16 @@ mod tests {
         ]);
         let factors = load_impact_factor_sets(&method).unwrap();
         assert_eq!(
-            factors[0].factors_by_flow[&(flow, "03.00.004".into())],
+            factors[0].factors_by_flow_direction
+                [&(flow, "03.00.004".into(), ExchangeDirection::Output)],
             3.02
         );
-        assert_eq!(factors[0].factors_by_flow[&(flow, "03.00.005".into())], 8.0);
-        assert_eq!(factors[0].factors_by_flow.len(), 2);
+        assert_eq!(
+            factors[0].factors_by_flow_direction
+                [&(flow, "03.00.005".into(), ExchangeDirection::Output)],
+            8.0
+        );
+        assert_eq!(factors[0].factors_by_flow_direction.len(), 2);
         let duplicate = nonregional_method(&[
             nonregional_factor(flow, "03.00.004", 3.02, None),
             nonregional_factor(flow, "03.00.004", 3.02, Some("GLO")),
@@ -19301,10 +19582,7 @@ mod tests {
             lookup("03.00.006", ExchangeDirection::Output),
             1e-30_f64.to_bits()
         );
-        assert_eq!(
-            factors[0].factors_by_flow[&(flow, "03.00.004".into())].to_bits(),
-            1.0_f64.to_bits()
-        );
+        assert_eq!(factors[0].factors_by_flow_direction.len(), 4);
     }
 
     #[test]
@@ -19323,7 +19601,7 @@ mod tests {
         let observations = [observation];
         let directions = unique_supported_direction_by_flow(&observations);
         assert_eq!(
-            build_lcia_factor_coverage(&observations, &factors, &directions)
+            build_lcia_factor_coverage(&observations, &factors, Some(&directions))
                 .unwrap()
                 .counts
                 .unmatched,
@@ -19331,7 +19609,7 @@ mod tests {
         );
         super::adapt_legacy_replay_factor_versions(&mut factors, &observations);
         assert_eq!(
-            build_lcia_factor_coverage(&observations, &factors, &directions)
+            build_lcia_factor_coverage(&observations, &factors, Some(&directions))
                 .unwrap()
                 .counts
                 .matched,
@@ -19376,6 +19654,7 @@ mod tests {
                 flow_idx: i32::try_from(i).unwrap(),
                 flow_id: *id,
                 flow_version: (*version).into(),
+                direction: Some(solver_worker::compiled_graph::CompiledExchangeDirection::Output),
                 kind: CompiledFlowKind::Elementary,
                 space: CompiledFlowSpace::Biosphere,
                 source_type: solver_worker::compiled_graph::CompiledSourceFlowType::Elementary,
@@ -19469,19 +19748,11 @@ mod tests {
         );
         let co2 = Uuid::parse_str("08a91e70-3ddc-11dd-9c14-0050c2490048").unwrap();
         let ammonia = Uuid::parse_str("08a91e70-3ddc-11dd-96ae-0050c2490048").unwrap();
-        let observations = [co2, ammonia].map(|flow_id| LciaExchangeObservation {
-            flow_id,
-            flow_version: "03.00.004".into(),
-            direction: Some(ExchangeDirection::Output),
-            direction_label: "Output".into(),
-            exchange_id: flow_id.to_string(),
-            amount: Some(1.0),
-        });
         let axis = [co2, ammonia]
-            .map(|id| super::flow_link_identity_from_parts(id, "03.00.004"))
+            .map(|id| super::BiosphereFlowAxisKey::new(id, "03.00.004", ExchangeDirection::Output))
             .into_iter()
             .collect();
-        let selected = select_active_lcia_factors(&factors, &axis, &observations, true);
+        let selected = select_active_lcia_factors(&factors, &axis, true);
         for (id, flow, value) in [
             ("6209b35f-9447-40b5-b68c-a1099e3674a0", co2, 1.0),
             ("b5c611c6-def3-11e6-bf01-fe55135034f3", ammonia, 3.02),
@@ -19491,8 +19762,11 @@ mod tests {
                 .position(|m| m.impact_id.to_string() == id)
                 .unwrap();
             assert_eq!(
-                selected.factors_by_impact[idx]
-                    [&super::flow_link_identity_from_parts(flow, "03.00.004")],
+                selected.factors_by_impact[idx][&super::BiosphereFlowAxisKey::new(
+                    flow,
+                    "03.00.004",
+                    ExchangeDirection::Output,
+                )],
                 value
             );
         }
@@ -20424,6 +20698,1105 @@ mod tests {
         assert_eq!(
             selected_ids,
             BTreeSet::from([consumer_id, competing_provider_id, pinned_provider_id])
+        );
+    }
+
+    fn test_flow_row(id: Uuid, version: &str, flow_type: &str) -> super::FlowRow {
+        let property_id = Uuid::from_u128(0xFFFF_0001);
+        super::FlowRow {
+            id,
+            version: version.to_owned(),
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            json: json!({
+                "flowDataSet": {
+                    "flowInformation": {
+                        "dataSetInformation": { "common:UUID": id.to_string() },
+                        "quantitativeReference": { "referenceToReferenceFlowProperty": "0" }
+                    },
+                    "modellingAndValidation": {
+                        "LCIMethod": { "typeOfDataSet": flow_type }
+                    },
+                    "flowProperties": {
+                        "flowProperty": [{
+                            "@dataSetInternalID": "0",
+                            "referenceToFlowPropertyDataSet": {
+                                "@type": "flow property data set",
+                                "@refObjectId": property_id.to_string(),
+                                "@version": "01.00.000"
+                            }
+                        }]
+                    }
+                }
+            }),
+        }
+    }
+
+    fn test_process_row(
+        id: Uuid,
+        name: &str,
+        reference_id: &str,
+        exchanges: &[serde_json::Value],
+    ) -> ProcessRow {
+        ProcessRow {
+            id,
+            version: "01.00.000".to_owned(),
+            model_id: None,
+            model_version: None,
+            user_id: None,
+            state_code: 100,
+            team_id: None,
+            review_id: None,
+            modified_at: None,
+            json: json!({
+                "processDataSet": {
+                    "processInformation": {
+                        "dataSetInformation": {
+                            "common:UUID": id.to_string(),
+                            "name": { "baseName": [{ "@xml:lang": "en", "#text": name }] }
+                        },
+                        "quantitativeReference": {
+                            "referenceToReferenceFlow": reference_id
+                        }
+                    },
+                    "exchanges": { "exchange": exchanges }
+                }
+            }),
+        }
+    }
+
+    fn test_exchange_json(
+        internal_id: &str,
+        direction: &str,
+        flow_id: Uuid,
+        flow_version: &str,
+        amount: f64,
+    ) -> serde_json::Value {
+        json!({
+            "@dataSetInternalID": internal_id,
+            "exchangeDirection": direction,
+            "referenceToFlowDataSet": {
+                "@type": "flow data set",
+                "@refObjectId": flow_id.to_string(),
+                "@version": flow_version
+            },
+            "meanAmount": amount.to_string(),
+            "resultingAmount": amount.to_string()
+        })
+    }
+
+    fn solve_unit_impacts(
+        payload: &solver_core::ModelSparseData,
+        process_idx: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let service = solver_core::SolverService::new();
+        service
+            .prepare(payload, solver_core::NumericOptions::default())
+            .expect("prepare solver");
+        let mut rhs = vec![0.0_f64; usize::try_from(payload.process_count).expect("process count")];
+        rhs[process_idx] = 1.0;
+        let solved = service
+            .solve_one(
+                payload.model_version,
+                solver_core::NumericOptions::default(),
+                &rhs,
+                solver_core::SolveOptions {
+                    return_x: true,
+                    return_g: false,
+                    return_h: true,
+                },
+            )
+            .expect("solve unit demand");
+        (
+            solved.x.expect("solution x"),
+            solved.h.expect("impact vector h"),
+        )
+    }
+
+    #[tokio::test]
+    async fn c01_directional_biosphere_fixes_mode_a_wrong_direction_and_mode_b_column_wiping() {
+        use solver_worker::calculation_evidence::{
+            CALCULATION_EVIDENCE_SCHEMA_VERSION, LcaCalculationEvidence, LciaFactorCoverageCounts,
+            LciaFactorCoverageEvidence, LciaMethodFactorCoverage,
+            LciaUncharacterizedEvidenceArtifact, MISSING_FACTOR_SEMANTICS, REPLAY_ARTIFACT_FORMAT,
+            REPLAY_COVERAGE_SCHEMA_VERSION,
+        };
+
+        let proc_emitter_id = Uuid::from_u128(0xC01_0001);
+        let proc_uptake_id = Uuid::from_u128(0xC01_0002);
+        let prod_a = Uuid::from_u128(0xC01_1001);
+        let prod_b = Uuid::from_u128(0xC01_1002);
+        let co2_flow = Uuid::from_u128(0xC01_2001);
+        let water_flow = Uuid::from_u128(0xC01_2002);
+        let n2_flow = Uuid::from_u128(0xC01_2003);
+
+        let prod_helper = Uuid::from_u128(0xC01_1003);
+        // Helper provider (0 emissions) so provider closure is 100% (`a_write_pct == 100.0`).
+        let p_helper = test_process_row(
+            Uuid::from_u128(0xC01_0000),
+            "helper-provider",
+            "0",
+            &[test_exchange_json(
+                "0",
+                "Output",
+                prod_helper,
+                "01.00.000",
+                1.0,
+            )],
+        );
+        // Process 0: emits 0.5 kg CO2 (Output), withdraws 10 m3 Water (Input),
+        // returns 4 m3 Water (Output), emits 2 kg uncharacterized N2 (Output).
+        let p0 = test_process_row(
+            proc_emitter_id,
+            "emitter-and-water-user",
+            "0",
+            &[
+                test_exchange_json("0", "Output", prod_a, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", prod_helper, "01.00.000", 1.0),
+                test_exchange_json("2", "Output", co2_flow, "03.00.004", 0.5),
+                test_exchange_json("3", "Input", water_flow, "03.00.004", 10.0),
+                test_exchange_json("4", "Output", water_flow, "03.00.004", 4.0),
+                test_exchange_json("5", "Output", n2_flow, "03.00.004", 2.0),
+            ],
+        );
+        // Process 1 (USLCI e281027f PLA pattern): takes 1.8 kg CO2 as Input on the exact same
+        // CO2 flow UUID/version whose CF only exists for Output.
+        let p1 = test_process_row(
+            proc_uptake_id,
+            "pla-biogenic-uptake",
+            "0",
+            &[
+                test_exchange_json("0", "Output", prod_b, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", prod_helper, "01.00.000", 1.0),
+                test_exchange_json("2", "Input", co2_flow, "03.00.004", 1.8),
+            ],
+        );
+
+        let climate_id = Uuid::from_u128(0xC01_3001);
+        let water_method_id = Uuid::from_u128(0xC01_3002);
+        let impact_sets = vec![
+            ImpactFactorSet {
+                impact_id: climate_id,
+                method_version: "01.00.000".to_owned(),
+                artifact_locator_id: climate_id,
+                impact_key: format!("method:{climate_id}"),
+                impact_name: "Climate change".to_owned(),
+                unit: "kg CO2 eq".to_owned(),
+                factors_by_flow_direction: HashMap::from([(
+                    (co2_flow, "03.00.004".to_owned(), ExchangeDirection::Output),
+                    1.0,
+                )]),
+            },
+            ImpactFactorSet {
+                impact_id: water_method_id,
+                method_version: "01.00.000".to_owned(),
+                artifact_locator_id: water_method_id,
+                impact_key: format!("method:{water_method_id}"),
+                impact_name: "Water use".to_owned(),
+                unit: "m3 world eq".to_owned(),
+                // Dual-direction opposite-sign CFs that used to cancel in Mode A (`factors_by_flow`)
+                // and wipe out in Mode B (`unique_supported_direction_by_flow`).
+                factors_by_flow_direction: HashMap::from([
+                    (
+                        (water_flow, "03.00.004".to_owned(), ExchangeDirection::Input),
+                        42.95,
+                    ),
+                    (
+                        (
+                            water_flow,
+                            "03.00.004".to_owned(),
+                            ExchangeDirection::Output,
+                        ),
+                        -42.95,
+                    ),
+                ]),
+            },
+        ];
+        let sources = super::provider_impact::FrozenSources::from_flows_and_methods(
+            vec![
+                test_flow_row(prod_a, "01.00.000", "Product flow"),
+                test_flow_row(prod_b, "01.00.000", "Product flow"),
+                test_flow_row(prod_helper, "01.00.000", "Product flow"),
+                test_flow_row(co2_flow, "03.00.004", "Elementary flow"),
+                test_flow_row(water_flow, "03.00.004", "Elementary flow"),
+                test_flow_row(n2_flow, "03.00.004", "Elementary flow"),
+            ],
+            &impact_sets,
+        );
+        let method = MethodSelection {
+            has_lcia: true,
+            method_id: None,
+            method_version: None,
+            method_count: 2,
+            factor_count: 3,
+            source_evidence: None,
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+
+        for directional_lcia in [false, true] {
+            let compiled = super::compile_scope_graph_from_source(
+                super::SnapshotSourceReader::Frozen(&sources),
+                vec![p0.clone(), p1.clone(), p_helper.clone()],
+                None,
+                None,
+                ProviderRule::SplitByProcessVolume,
+                NormalizationMode::Strict,
+                AllocationMode::Strict,
+                &impact_sets,
+                &super::ProviderLineageIndex::default(),
+                super::ArtifactPurpose::CalculationBundle,
+                directional_lcia,
+            )
+            .await
+            .expect("compile directional biosphere graph");
+
+            // CO2 has 2 directional rows (Input & Output), Water has 2 (Input & Output), N2 has 1 (Output).
+            let biosphere_flows = compiled
+                .graph
+                .flows
+                .iter()
+                .filter(|flow| flow.space == CompiledFlowSpace::Biosphere)
+                .collect::<Vec<_>>();
+            assert_eq!(biosphere_flows.len(), 5);
+            assert!(biosphere_flows.iter().all(|flow| flow.direction.is_some()));
+
+            let built = super::assemble_sparse_payload_with_selection(
+                Uuid::new_v4(),
+                &method,
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                &compiled.graph,
+                0.999_999,
+                1e-12,
+                true,
+                &impact_sets,
+                &compiled.lcia_exchange_observations,
+                directional_lcia,
+                &compiled.active_lcia_factors,
+                super::matrix_readiness_policy(
+                    &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                    true,
+                ),
+            )
+            .expect("assemble directional snapshot");
+
+            // Normal unmatched flows (N2 and CO2 Input) must NOT fail readiness.
+            assert_eq!(built.readiness.status, ReadinessStatus::Passed);
+            assert_eq!(built.readiness.next_action, "publish_ready");
+            assert_eq!(
+                built.readiness.blockers,
+                [] as [solver_worker::readiness::ReadinessFinding; 0]
+            );
+            assert!(built.readiness.findings.iter().any(|finding| {
+                finding.code == "lcia_factor_coverage_unmatched"
+                    && finding.severity == solver_worker::readiness::FindingSeverity::Info
+            }));
+
+            // Full Leontief + LCIA solve:
+            // Process 0: Climate = 0.5 * 1.0 = 0.5; Water = 10 * 42.95 + 4 * (-42.95) = 257.7.
+            let (_x0, h0) = solve_unit_impacts(&built.data, 0);
+            assert_close(h0[0], 0.5);
+            assert_close(h0[1], 257.7);
+
+            // Process 1 (PLA CO2 Input): NO wrong-direction characterization on Output-only CF!
+            let (_x1, h1) = solve_unit_impacts(&built.data, 1);
+            assert_close(h1[0], 0.0);
+            assert_close(h1[1], 0.0);
+
+            if directional_lcia {
+                let coverage = built.lcia_factor_coverage.expect("v2 factor coverage");
+                // 5 observations x 2 methods = 10 pairs:
+                // Climate: 1 matched (CO2 Output), 4 unmatched.
+                // Water: 2 matched (Water Input + Water Output), 3 unmatched.
+                assert_eq!(coverage.counts.matched, 3);
+                assert_eq!(coverage.counts.unmatched, 7);
+                assert_eq!(coverage.counts.unsupported_direction, 0);
+                assert_eq!(coverage.counts.invalid, 0);
+            }
+        }
+
+        // Now verify an exchange with invalid/missing direction triggers fatal
+        // unsupported_direction readiness blocker (not silently collapsed or passed).
+        let p_bad = test_process_row(
+            Uuid::from_u128(0xC01_0003),
+            "bad-direction-process",
+            "0",
+            &[
+                test_exchange_json("0", "Output", prod_a, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", prod_helper, "01.00.000", 1.0),
+                test_exchange_json("2", "Output", co2_flow, "03.00.004", 0.5),
+                test_exchange_json("3", "Sideways", n2_flow, "03.00.004", 1.0),
+            ],
+        );
+        let compiled_bad = super::compile_scope_graph_from_source(
+            super::SnapshotSourceReader::Frozen(&sources),
+            vec![p_bad, p_helper],
+            None,
+            None,
+            ProviderRule::SplitByProcessVolume,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+            &impact_sets,
+            &super::ProviderLineageIndex::default(),
+            super::ArtifactPurpose::CalculationBundle,
+            true,
+        )
+        .await
+        .expect("compile bad-direction process");
+        let built_bad = super::assemble_sparse_payload_with_selection(
+            Uuid::new_v4(),
+            &method,
+            &test_snapshot_build_config("tidas-reference-allocation-v5"),
+            &compiled_bad.graph,
+            0.999_999,
+            1e-12,
+            true,
+            &impact_sets,
+            &compiled_bad.lcia_exchange_observations,
+            true,
+            &compiled_bad.active_lcia_factors,
+            super::matrix_readiness_policy(
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                true,
+            ),
+        )
+        .expect("assemble bad-direction snapshot");
+        let bad_coverage = built_bad.lcia_factor_coverage.expect("bad coverage");
+        assert_eq!(bad_coverage.counts.unsupported_direction, 2);
+        assert_eq!(built_bad.readiness.status, ReadinessStatus::Failed);
+        assert_eq!(
+            built_bad.readiness.next_action,
+            "repair_lcia_factors_then_recheck"
+        );
+        assert!(
+            built_bad
+                .readiness
+                .blockers
+                .iter()
+                .any(|blocker| { blocker.code == "lcia_factor_coverage_unsupported_direction" })
+        );
+
+        // Reusable snapshot index gate must accept normal unmatched > 0 and reject fatal
+        // unsupported_direction > 0 or invalid > 0.
+        let actor = Uuid::new_v4();
+        let manifest = solver_worker::calculation_evidence::expected_scope_manifest(actor);
+        let scope_hash =
+            solver_worker::calculation_evidence::canonical_json_sha256(&manifest).expect("hash");
+        let validated_scope = solver_worker::calculation_evidence::ValidatedPublicOwnerDraftScope {
+            actor_user_id: actor,
+            include_user_unassigned_only: false,
+            include_user_review_free_only: false,
+            scope_manifest: manifest,
+            scope_manifest_sha256: scope_hash.clone(),
+            lcia_method_factor_source:
+                solver_worker::calculation_evidence::method_factor_source_contract_fixture(),
+            lcia_factor_coverage_contract:
+                solver_worker::calculation_evidence::expected_factor_coverage_contract(),
+        };
+        let source_evidence = solver_worker::calculation_evidence::LcaMethodFactorSourceSnapshot {
+            schema_version:
+                solver_worker::calculation_evidence::METHOD_SOURCE_SNAPSHOT_SCHEMA_VERSION
+                    .to_owned(),
+            source_kind: "static_cache_bundle".to_owned(),
+            bundle_manifest_path:
+                solver_worker::calculation_evidence::STATIC_CACHE_BUNDLE_MANIFEST_PATH.to_owned(),
+            bundle_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_BUNDLE_MANIFEST_SHA256.to_owned(),
+            bundle_version: solver_worker::calculation_evidence::RELEASE_BUNDLE_VERSION.to_owned(),
+            source_snapshot_sha256:
+                solver_worker::calculation_evidence::RELEASE_SOURCE_SNAPSHOT_SHA256.to_owned(),
+            method_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_METHOD_MANIFEST_SHA256.to_owned(),
+            factor_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_FACTOR_MANIFEST_SHA256.to_owned(),
+            method_identity_manifest_sha256:
+                solver_worker::calculation_evidence::RELEASE_METHOD_IDENTITY_MANIFEST_SHA256
+                    .to_owned(),
+            method_count: solver_worker::calculation_evidence::RELEASE_METHOD_COUNT,
+        };
+        let reuse_method = MethodSelection {
+            has_lcia: true,
+            method_id: None,
+            method_version: None,
+            method_count: 25,
+            factor_count: 0,
+            source_evidence: Some(source_evidence.clone()),
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+        let build_reuse_index =
+            |snapshot_id: Uuid, unmatched: u64, unsupported: u64, invalid: u64| {
+                let mut by_method = solver_worker::calculation_evidence::RELEASE_METHOD_IDENTITIES
+                    .into_iter()
+                    .map(
+                        |(method_id, method_version, locator_id)| LciaMethodFactorCoverage {
+                            method_id: Uuid::parse_str(method_id).expect("method id"),
+                            method_version: method_version.to_owned(),
+                            artifact_locator_id: Uuid::parse_str(locator_id).expect("locator id"),
+                            counts: LciaFactorCoverageCounts {
+                                matched: 10,
+                                unmatched: 0,
+                                invalid: 0,
+                                unsupported_direction: 0,
+                            },
+                        },
+                    )
+                    .collect::<Vec<_>>();
+                by_method[0].counts.matched -= unmatched + unsupported + invalid;
+                by_method[0].counts.unmatched = unmatched;
+                by_method[0].counts.unsupported_direction = unsupported;
+                by_method[0].counts.invalid = invalid;
+                let total_gap = unmatched + unsupported + invalid;
+                let evidence = LcaCalculationEvidence {
+                    schema_version: CALCULATION_EVIDENCE_SCHEMA_VERSION.to_owned(),
+                    scope_manifest_sha256: scope_hash.clone(),
+                    lcia_method_factor_source: source_evidence.clone(),
+                    lcia_factor_coverage: LciaFactorCoverageEvidence {
+                        schema_version: REPLAY_COVERAGE_SCHEMA_VERSION.to_owned(),
+                        source_snapshot_sha256: source_evidence.source_snapshot_sha256.clone(),
+                        method_manifest_sha256: source_evidence.method_manifest_sha256.clone(),
+                        factor_manifest_sha256: source_evidence.factor_manifest_sha256.clone(),
+                        method_identity_manifest_sha256: source_evidence
+                            .method_identity_manifest_sha256
+                            .clone(),
+                        count_unit: "exchange_method_pair".to_owned(),
+                        key_dimensions: ["method_id", "method_version", "flow_uuid", "direction"]
+                            .into_iter()
+                            .map(ToOwned::to_owned)
+                            .collect(),
+                        coverage_status: "incomplete_coverage".to_owned(),
+                        missing_factor_semantics: MISSING_FACTOR_SEMANTICS.to_owned(),
+                        counts: LciaFactorCoverageCounts {
+                            matched: 250 - total_gap,
+                            unmatched,
+                            invalid,
+                            unsupported_direction: unsupported,
+                        },
+                        by_method,
+                        uncharacterized_evidence: Some(LciaUncharacterizedEvidenceArtifact {
+                            artifact_url: "s3://test/release.json.zst".to_owned(),
+                            artifact_format: REPLAY_ARTIFACT_FORMAT.to_owned(),
+                            artifact_sha256: "a".repeat(64),
+                            record_count: total_gap,
+                        }),
+                    },
+                };
+                serde_json::to_vec(&super::SnapshotIndexDocument {
+                    version: 1,
+                    snapshot_id,
+                    process_count: 1,
+                    impact_count: 25,
+                    process_map: Vec::new(),
+                    impact_map: Vec::new(),
+                    calculation_evidence: Some(evidence),
+                })
+                .expect("serialize index")
+            };
+        let snap_id = Uuid::new_v4();
+        super::validate_reusable_snapshot_index(
+            &build_reuse_index(snap_id, 2, 0, 0),
+            snap_id,
+            Some(&validated_scope),
+            &reuse_method,
+        )
+        .expect("reusable snapshot with normal unmatched flows must pass");
+        let reuse_dir_err = super::validate_reusable_snapshot_index(
+            &build_reuse_index(snap_id, 0, 2, 0),
+            snap_id,
+            Some(&validated_scope),
+            &reuse_method,
+        )
+        .expect_err("reusable snapshot with unsupported_direction must fail");
+        assert!(
+            reuse_dir_err
+                .to_string()
+                .contains("lcia_factor_coverage_unsupported_direction"),
+            "{reuse_dir_err}"
+        );
+        let reuse_inv_err = super::validate_reusable_snapshot_index(
+            &build_reuse_index(snap_id, 0, 0, 1),
+            snap_id,
+            Some(&validated_scope),
+            &reuse_method,
+        )
+        .expect_err("reusable snapshot with invalid amount must fail");
+        assert!(
+            reuse_inv_err
+                .to_string()
+                .contains("lcia_factor_coverage_invalid_amount"),
+            "{reuse_inv_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn c02_net_merge_and_avoided_burden_cover_bafu_uslci_and_public_100_patterns() {
+        let co2_flow = Uuid::from_u128(0xC02_0001);
+        let steam_flow = Uuid::from_u128(0xC02_0002);
+        let diesel_flow = Uuid::from_u128(0xC02_0003);
+        let gasoline_flow = Uuid::from_u128(0xC02_0004);
+        let elec_flow = Uuid::from_u128(0xC02_0005);
+        let waste_flow = Uuid::from_u128(0xC02_0006);
+        let bafu_ref_flow = Uuid::from_u128(0xC02_0010);
+        let pos_net_ref_flow = Uuid::from_u128(0xC02_0011);
+        let cancel_ref_flow = Uuid::from_u128(0xC02_0012);
+        let refinery_ref_flow = Uuid::from_u128(0xC02_0013);
+        let waste_heat_ref_flow = Uuid::from_u128(0xC02_0014);
+        let waste_avoid_ref_flow = Uuid::from_u128(0xC02_0015);
+        let uslci_ref_flow = Uuid::from_u128(0xC02_0016);
+
+        let steam_provider_id = Uuid::from_u128(0xC02_1001);
+        let diesel_provider_id = Uuid::from_u128(0xC02_1002);
+        let elec_primary_id = Uuid::from_u128(0xC02_1003);
+        let elec_secondary_id = Uuid::from_u128(0xC02_1004);
+        let waste_treatment_id = Uuid::from_u128(0xC02_1005);
+        let bafu_consumer_id = Uuid::from_u128(0xC02_2001);
+        let pos_net_consumer_id = Uuid::from_u128(0xC02_2002);
+        let cancel_consumer_id = Uuid::from_u128(0xC02_2003);
+        let refinery_47b7_id = Uuid::from_u128(0xC02_2004);
+        let waste_heat_e38a_id = Uuid::from_u128(0xC02_2005);
+        let waste_avoid_6fe3_id = Uuid::from_u128(0xC02_2006);
+        let uslci_multi_id = Uuid::from_u128(0xC02_2007);
+
+        // Providers:
+        // 0: Steam provider (Product Output QRef=1, emits 2 kg CO2/unit)
+        let p_steam = test_process_row(
+            steam_provider_id,
+            "steam-provider",
+            "0",
+            &[
+                test_exchange_json("0", "Output", steam_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", co2_flow, "03.00.004", 2.0),
+            ],
+        );
+        // 1: Diesel provider (Product Output QRef=1, emits 3 kg CO2/unit)
+        let p_diesel = test_process_row(
+            diesel_provider_id,
+            "diesel-provider",
+            "0",
+            &[
+                test_exchange_json("0", "Output", diesel_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", co2_flow, "03.00.004", 3.0),
+            ],
+        );
+        // 2 & 3: Two electricity providers with production volumes 300 (75%) and 100 (25%)
+        // emitting 4 kg and 8 kg CO2/unit -> volume-weighted impact = 0.75*4 + 0.25*8 = 5 kg CO2/unit.
+        let mut p_elec_primary = test_process_row(
+            elec_primary_id,
+            "elec-provider-a",
+            "0",
+            &[
+                test_exchange_json("0", "Output", elec_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", co2_flow, "03.00.004", 4.0),
+            ],
+        );
+        p_elec_primary.json["processDataSet"]["processInformation"]["geography"] =
+            json!({ "locationOfOperationSupplyOrProduction": { "@location": "US" } });
+        p_elec_primary.json["processDataSet"]["modellingAndValidation"]["dataSourcesTreatmentAndRepresentativeness"] =
+            json!({ "annualSupplyOrProductionVolume": "300" });
+        let mut p_elec_secondary = test_process_row(
+            elec_secondary_id,
+            "elec-provider-b",
+            "0",
+            &[
+                test_exchange_json("0", "Output", elec_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", co2_flow, "03.00.004", 8.0),
+            ],
+        );
+        p_elec_secondary.json["processDataSet"]["processInformation"]["geography"] =
+            json!({ "locationOfOperationSupplyOrProduction": { "@location": "US" } });
+        p_elec_secondary.json["processDataSet"]["modellingAndValidation"]["dataSourcesTreatmentAndRepresentativeness"] =
+            json!({ "annualSupplyOrProductionVolume": "100" });
+        // 4: Waste treatment provider (Waste Input QRef=1 -> ref_coeff = -1, emits 10 kg CO2/unit)
+        let p_waste_tx = test_process_row(
+            waste_treatment_id,
+            "waste-treatment-provider",
+            "0",
+            &[
+                test_exchange_json("0", "Input", waste_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Output", co2_flow, "03.00.004", 10.0),
+            ],
+        );
+
+        // Consumers:
+        // 5: BAFU 2bcae8e8 pattern: same-flow Input +1.77 and Input -3.57 -> net Input -1.80 steam, direct 10 kg CO2
+        let p_bafu = test_process_row(
+            bafu_consumer_id,
+            "bafu-2bcae8e8-net-negative",
+            "0",
+            &[
+                test_exchange_json("0", "Output", bafu_ref_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", steam_flow, "01.00.000", 1.77),
+                test_exchange_json("2", "Input", steam_flow, "01.00.000", -3.57),
+                test_exchange_json("3", "Output", co2_flow, "03.00.004", 10.0),
+            ],
+        );
+        // 6: Mixed positive net: Input +5.0 and Input -2.0 -> net Input +3.0 steam, direct 1 kg CO2
+        let p_pos_net = test_process_row(
+            pos_net_consumer_id,
+            "mixed-positive-net",
+            "0",
+            &[
+                test_exchange_json("0", "Output", pos_net_ref_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", steam_flow, "01.00.000", 5.0),
+                test_exchange_json("2", "Input", steam_flow, "01.00.000", -2.0),
+                test_exchange_json("3", "Output", co2_flow, "03.00.004", 1.0),
+            ],
+        );
+        // 7: Exact cancellation: Input +2.0 and Input -2.0 -> 0.0 (no edge, no unresolved balance)
+        let p_cancel = test_process_row(
+            cancel_consumer_id,
+            "exact-cancellation",
+            "0",
+            &[
+                test_exchange_json("0", "Output", cancel_ref_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", steam_flow, "01.00.000", 2.0),
+                test_exchange_json("2", "Input", steam_flow, "01.00.000", -2.0),
+                test_exchange_json("3", "Output", co2_flow, "03.00.004", 7.0),
+            ],
+        );
+        // 8: public_100 47b7acc5 pattern: QRef=1000, Diesel Input +4310 AND co-product Diesel Output +4310,
+        // co-product Gasoline Output +7520, avoided Steam Input -6380, direct CO2 5000 (5 per unit).
+        let p_47b7 = test_process_row(
+            refinery_47b7_id,
+            "public-100-47b7acc5-refinery",
+            "0",
+            &[
+                test_exchange_json("0", "Output", refinery_ref_flow, "01.00.000", 1000.0),
+                test_exchange_json("1", "Input", diesel_flow, "01.00.000", 4310.0),
+                test_exchange_json("2", "Output", diesel_flow, "01.00.000", 4310.0),
+                test_exchange_json("3", "Output", gasoline_flow, "01.00.000", 7520.0),
+                test_exchange_json("4", "Input", steam_flow, "01.00.000", -6380.0),
+                test_exchange_json("5", "Output", co2_flow, "03.00.004", 5000.0),
+            ],
+        );
+        // 9: public_100 e38ac1a8 pattern: QRef=100, avoided waste-heat electricity Input -81.828
+        let p_e38a = test_process_row(
+            waste_heat_e38a_id,
+            "public-100-e38ac1a8-waste-heat",
+            "0",
+            &[
+                test_exchange_json("0", "Output", waste_heat_ref_flow, "01.00.000", 100.0),
+                test_exchange_json("1", "Input", elec_flow, "01.00.000", -81.828),
+                test_exchange_json("2", "Output", co2_flow, "03.00.004", 1000.0),
+            ],
+        );
+        // 10: public_100 6fe31c83 pattern: QRef=1000, avoided Waste Output -700 -> -0.7 per unit
+        let p_6fe3 = test_process_row(
+            waste_avoid_6fe3_id,
+            "public-100-6fe31c83-avoided-waste",
+            "0",
+            &[
+                test_exchange_json("0", "Output", waste_avoid_ref_flow, "01.00.000", 1000.0),
+                test_exchange_json("1", "Output", waste_flow, "01.00.000", -700.0),
+                test_exchange_json("2", "Output", co2_flow, "03.00.004", 20000.0),
+            ],
+        );
+        // 11: USLCI isAvoidedProduct with explicit defaultProvider hint pointing at elec_secondary
+        let mut uslci_avoided_ex = test_exchange_json("1", "Input", elec_flow, "01.00.000", -2.0);
+        uslci_avoided_ex["common:other"] = json!({
+            "tiangong:defaultProvider": {
+                "@type": "process data set",
+                "@refObjectId": elec_secondary_id.to_string(),
+                "@version": "01.00.000"
+            }
+        });
+        let p_uslci = test_process_row(
+            uslci_multi_id,
+            "uslci-avoided-product",
+            "0",
+            &[
+                test_exchange_json("0", "Output", uslci_ref_flow, "01.00.000", 1.0),
+                uslci_avoided_ex,
+                test_exchange_json("2", "Output", co2_flow, "03.00.004", 20.0),
+            ],
+        );
+
+        let flows = vec![
+            test_flow_row(co2_flow, "03.00.004", "Elementary flow"),
+            test_flow_row(steam_flow, "01.00.000", "Product flow"),
+            test_flow_row(diesel_flow, "01.00.000", "Product flow"),
+            test_flow_row(gasoline_flow, "01.00.000", "Product flow"),
+            test_flow_row(elec_flow, "01.00.000", "Product flow"),
+            test_flow_row(waste_flow, "01.00.000", "Waste flow"),
+            test_flow_row(bafu_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(pos_net_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(cancel_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(refinery_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(waste_heat_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(waste_avoid_ref_flow, "01.00.000", "Product flow"),
+            test_flow_row(uslci_ref_flow, "01.00.000", "Product flow"),
+        ];
+        let climate_id = Uuid::from_u128(0xC02_3001);
+        let impact_sets = vec![ImpactFactorSet {
+            impact_id: climate_id,
+            method_version: "01.00.000".to_owned(),
+            artifact_locator_id: climate_id,
+            impact_key: format!("method:{climate_id}"),
+            impact_name: "Climate change".to_owned(),
+            unit: "kg CO2 eq".to_owned(),
+            factors_by_flow_direction: HashMap::from([(
+                (co2_flow, "03.00.004".to_owned(), ExchangeDirection::Output),
+                1.0,
+            )]),
+        }];
+        let sources = super::provider_impact::FrozenSources::from_flows_and_methods(
+            flows.clone(),
+            &impact_sets,
+        );
+        let method = MethodSelection {
+            has_lcia: true,
+            method_id: None,
+            method_version: None,
+            method_count: 1,
+            factor_count: 1,
+            source_evidence: None,
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+        let all_processes = vec![
+            p_steam,
+            p_diesel,
+            p_elec_primary,
+            p_elec_secondary,
+            p_waste_tx,
+            p_bafu,
+            p_pos_net,
+            p_cancel,
+            p_47b7,
+            p_e38a,
+            p_6fe3,
+            p_uslci,
+        ];
+
+        let compiled = super::compile_scope_graph_from_source(
+            super::SnapshotSourceReader::Frozen(&sources),
+            all_processes.clone(),
+            None,
+            None,
+            ProviderRule::SplitByProcessVolume,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+            &impact_sets,
+            &super::ProviderLineageIndex::default(),
+            super::ArtifactPurpose::CalculationBundle,
+            true,
+        )
+        .await
+        .expect("compile c02 graph");
+
+        // Exact cancellation (idx 7) must leave zero technosphere edges and zero unresolved balances.
+        assert!(
+            !compiled
+                .graph
+                .technosphere_edges
+                .iter()
+                .any(|edge| edge.consumer_idx == 7)
+        );
+        assert!(
+            !compiled
+                .graph
+                .unresolved_balances
+                .iter()
+                .any(|item| item.dependent_process_idx == 7)
+        );
+        // 47b7acc5 (idx 8) co-product Outputs (Diesel Output & Gasoline Output) stay unresolved
+        // (NEVER falsely credited against Product Output providers), while Diesel Input +4.31
+        // and avoided Steam Input -6.38 BOTH link cleanly.
+        let refinery_unresolved = compiled
+            .graph
+            .unresolved_balances
+            .iter()
+            .filter(|item| item.dependent_process_idx == 8)
+            .map(|item| item.flow_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            refinery_unresolved,
+            BTreeSet::from([diesel_flow, gasoline_flow])
+        );
+        assert!(compiled.graph.provider_decisions.iter().any(|decision| {
+            decision.consumer_idx == 5
+                && decision.flow_id == steam_flow
+                && decision.candidates.iter().any(|candidate| {
+                    candidate.eligibility
+                        == CompiledProviderCandidateEligibility::AcceptedAvoidedBurdenReference
+                })
+        }));
+
+        let built = super::assemble_sparse_payload_with_selection(
+            Uuid::new_v4(),
+            &method,
+            &test_snapshot_build_config("tidas-reference-allocation-v5"),
+            &compiled.graph,
+            0.999_999,
+            1e-12,
+            true,
+            &impact_sets,
+            &compiled.lcia_exchange_observations,
+            true,
+            &compiled.active_lcia_factors,
+            super::matrix_readiness_policy(
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                true,
+            ),
+        )
+        .expect("assemble c02 snapshot");
+
+        // 5: BAFU 2bcae8e8: x[steam] = -1.80, h = 10.0 + (-1.80 * 2.0) = 6.40.
+        let (x_bafu, h_bafu) = solve_unit_impacts(&built.data, 5);
+        assert_close(x_bafu[0], -1.80);
+        assert_close(h_bafu[0], 6.40);
+
+        // 6: Mixed positive net: x[steam] = +3.0, h = 1.0 + 3.0 * 2.0 = 7.0.
+        let (x_pos, h_pos) = solve_unit_impacts(&built.data, 6);
+        assert_close(x_pos[0], 3.0);
+        assert_close(h_pos[0], 7.0);
+
+        // 7: Exact cancellation: x[steam] = 0.0, h = 7.0.
+        let (x_cancel, h_cancel) = solve_unit_impacts(&built.data, 7);
+        assert_close(x_cancel[0], 0.0);
+        assert_close(h_cancel[0], 7.0);
+
+        // 8: 47b7acc5 refinery: Diesel Input +4.31 (x[1]=+4.31, NOT cancelled by Diesel Output!),
+        // avoided Steam Input -6.38 (x[0]=-6.38), direct CO2 = 5.0.
+        // h = 5.0 + 4.31 * 3.0 + (-6.38) * 2.0 = 5.0 + 12.93 - 12.76 = 5.17.
+        let (x_47b7, h_47b7) = solve_unit_impacts(&built.data, 8);
+        assert_close(x_47b7[1], 4.31);
+        assert_close(x_47b7[0], -6.38);
+        assert_close(h_47b7[0], 5.17);
+
+        // 9: e38ac1a8 waste-heat electricity: -0.81828 split 75/25 across elec A (4) & elec B (8).
+        // h = 10.0 + (-0.81828) * 5.0 = 5.9086.
+        let (x_e38a, h_e38a) = solve_unit_impacts(&built.data, 9);
+        assert_close(x_e38a[2], -0.81828 * 0.75);
+        assert_close(x_e38a[3], -0.81828 * 0.25);
+        assert_close(h_e38a[0], 5.9086);
+
+        // 10: 6fe31c83 avoided waste treatment: x[4] = -0.7, h = 20.0 + (-0.7) * 10.0 = 13.0.
+        let (x_6fe3, h_6fe3) = solve_unit_impacts(&built.data, 10);
+        assert_close(x_6fe3[4], -0.7);
+        assert_close(h_6fe3[0], 13.0);
+
+        // 11: USLCI avoided product with default volume split (when hints disabled):
+        // -2.0 split 75/25 -> x[2]=-1.5, x[3]=-0.5, h = 20 - 10 = 10.0.
+        let (x_uslci, h_uslci) = solve_unit_impacts(&built.data, 11);
+        assert_close(x_uslci[2], -1.5);
+        assert_close(x_uslci[3], -0.5);
+        assert_close(h_uslci[0], 10.0);
+
+        // Request-root BFS closure must pull in avoided-burden providers (both Product Input and
+        // Waste Output), and honor explicit defaultProvider hint when enabled.
+        let mut resolved_flow_meta = super::ResolvedFlowMetadata::default();
+        let mut flow_spaces = HashMap::new();
+        for row in flows {
+            let identity = super::flow_link_identity_from_parts(row.id, &row.version);
+            let source_type = super::classify_source_flow_type(&row.json);
+            flow_spaces.insert(
+                identity.clone(),
+                super::flow_space_for_source_type(source_type),
+            );
+            resolved_flow_meta.by_identity.insert(identity, row);
+        }
+        let bfs_avoided = super::resolve_process_selection_with_options(
+            all_processes.clone(),
+            false,
+            &[100],
+            None,
+            &[
+                RequestRootProcess::new(bafu_consumer_id, "01.00.000".to_owned()),
+                RequestRootProcess::new(waste_avoid_6fe3_id, "01.00.000".to_owned()),
+            ],
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+            Some(&resolved_flow_meta),
+            &super::ProviderLineageIndex::default(),
+            false,
+        )
+        .expect("bfs avoided burden closure");
+        let bfs_ids = bfs_avoided
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            bfs_ids,
+            BTreeSet::from([
+                bafu_consumer_id,
+                steam_provider_id,
+                waste_avoid_6fe3_id,
+                waste_treatment_id,
+            ])
+        );
+
+        let bfs_explicit = super::resolve_process_selection_with_options(
+            all_processes,
+            false,
+            &[100],
+            None,
+            &[RequestRootProcess::new(
+                uslci_multi_id,
+                "01.00.000".to_owned(),
+            )],
+            ProviderRule::SplitByProcessVolume,
+            0,
+            Some(&flow_spaces),
+            Some(&resolved_flow_meta),
+            &super::ProviderLineageIndex::default(),
+            true,
+        )
+        .expect("bfs avoided burden explicit provider hint");
+        let explicit_ids = bfs_explicit
+            .processes
+            .iter()
+            .map(|proc| proc.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            explicit_ids,
+            BTreeSet::from([uslci_multi_id, elec_secondary_id])
+        );
+    }
+
+    #[tokio::test]
+    async fn c02_preserves_singular_and_self_loop_safeguards_for_avoided_burden() {
+        let loop_flow = Uuid::from_u128(0xC02_9001);
+        let co2_flow = Uuid::from_u128(0xC02_9002);
+        let sources = super::provider_impact::FrozenSources::from_flows_and_methods(
+            vec![
+                test_flow_row(loop_flow, "01.00.000", "Product flow"),
+                test_flow_row(co2_flow, "03.00.004", "Elementary flow"),
+            ],
+            &[],
+        );
+        let method = MethodSelection {
+            has_lcia: false,
+            method_id: None,
+            method_version: None,
+            method_count: 0,
+            factor_count: 0,
+            source_evidence: None,
+            rows: Vec::new(),
+            static_bundle: None,
+        };
+
+        // 1. Singular self-loop (A_ii = +1.0 => M_ii = 1 - 1 = 0): high singular risk blocker &
+        // solver factorization failure.
+        let p_singular = test_process_row(
+            Uuid::from_u128(0xC02_9101),
+            "singular-self-loop",
+            "0",
+            &[
+                test_exchange_json("0", "Output", loop_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", loop_flow, "01.00.000", 1.0),
+            ],
+        );
+        let compiled_singular = super::compile_scope_graph_from_source(
+            super::SnapshotSourceReader::Frozen(&sources),
+            vec![p_singular],
+            None,
+            None,
+            ProviderRule::SplitByProcessVolume,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+            &[],
+            &super::ProviderLineageIndex::default(),
+            super::ArtifactPurpose::CalculationBundle,
+            false,
+        )
+        .await
+        .expect("compile singular self-loop");
+        let built_singular = super::assemble_sparse_payload_with_selection(
+            Uuid::new_v4(),
+            &method,
+            &test_snapshot_build_config("tidas-reference-allocation-v5"),
+            &compiled_singular.graph,
+            0.999_999,
+            1e-12,
+            false,
+            &[],
+            &[],
+            false,
+            &compiled_singular.active_lcia_factors,
+            super::matrix_readiness_policy(
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                false,
+            ),
+        )
+        .expect("assemble singular self-loop");
+        assert_eq!(built_singular.coverage.singular_risk.risk_level, "high");
+        assert_eq!(
+            built_singular.coverage.singular_risk.m_zero_diagonal_count,
+            1
+        );
+        assert_eq!(built_singular.readiness.status, ReadinessStatus::Failed);
+        assert!(
+            built_singular
+                .readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == "singular_risk_high")
+        );
+
+        // 2. Large negative self-loop from avoided-burden self-credit (A_ii = -1.5, |A_ii| >= cutoff):
+        // caught as medium singular risk blocker by self_loop_cutoff safeguard.
+        let p_neg_loop = test_process_row(
+            Uuid::from_u128(0xC02_9102),
+            "negative-self-loop",
+            "0",
+            &[
+                test_exchange_json("0", "Output", loop_flow, "01.00.000", 1.0),
+                test_exchange_json("1", "Input", loop_flow, "01.00.000", -1.5),
+            ],
+        );
+        let compiled_neg = super::compile_scope_graph_from_source(
+            super::SnapshotSourceReader::Frozen(&sources),
+            vec![p_neg_loop],
+            None,
+            None,
+            ProviderRule::SplitByProcessVolume,
+            NormalizationMode::Strict,
+            AllocationMode::Strict,
+            &[],
+            &super::ProviderLineageIndex::default(),
+            super::ArtifactPurpose::CalculationBundle,
+            false,
+        )
+        .await
+        .expect("compile negative self-loop");
+        let built_neg = super::assemble_sparse_payload_with_selection(
+            Uuid::new_v4(),
+            &method,
+            &test_snapshot_build_config("tidas-reference-allocation-v5"),
+            &compiled_neg.graph,
+            0.999_999,
+            1e-12,
+            false,
+            &[],
+            &[],
+            false,
+            &compiled_neg.active_lcia_factors,
+            super::matrix_readiness_policy(
+                &test_snapshot_build_config("tidas-reference-allocation-v5"),
+                false,
+            ),
+        )
+        .expect("assemble negative self-loop");
+        assert_eq!(built_neg.coverage.singular_risk.risk_level, "medium");
+        assert_eq!(
+            built_neg
+                .coverage
+                .singular_risk
+                .prefilter_diag_abs_ge_cutoff,
+            1
+        );
+        assert_eq!(built_neg.readiness.status, ReadinessStatus::Failed);
+        assert!(
+            built_neg
+                .readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == "singular_risk_medium")
         );
     }
 }

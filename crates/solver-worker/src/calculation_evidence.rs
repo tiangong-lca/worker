@@ -267,7 +267,7 @@ pub struct LciaExchangeObservation {
     pub amount: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LciaExchangeDirection {
     Input,
     Output,
@@ -864,6 +864,25 @@ pub fn validate_calculation_evidence(evidence: &LcaCalculationEvidence) -> anyho
     Ok(())
 }
 
+/// Separates fatal LCIA factor-coverage gaps (`unsupported_direction > 0`, `invalid > 0`)
+/// from normal uncharacterized elementary flows (`unmatched > 0`).
+pub fn ensure_no_fatal_lcia_coverage_gaps(evidence: &LcaCalculationEvidence) -> anyhow::Result<()> {
+    let counts = &evidence.lcia_factor_coverage.counts;
+    if counts.unsupported_direction > 0 {
+        return Err(anyhow::anyhow!(
+            "lcia_factor_coverage_unsupported_direction: snapshot LCIA coverage has {} unsupported_direction pairs",
+            counts.unsupported_direction
+        ));
+    }
+    if counts.invalid > 0 {
+        return Err(anyhow::anyhow!(
+            "lcia_factor_coverage_invalid_amount: snapshot LCIA coverage has {} invalid pairs",
+            counts.invalid
+        ));
+    }
+    Ok(())
+}
+
 /// Enforces exact solve binding and prevents scoped snapshots from falling back to v1.
 pub fn validate_calculation_evidence_binding(
     snapshot_evidence: Option<&LcaCalculationEvidence>,
@@ -885,6 +904,7 @@ pub fn validate_calculation_evidence_binding(
                     "calculation evidence binding differs from snapshot evidence"
                 ));
             }
+            ensure_no_fatal_lcia_coverage_gaps(snapshot)?;
             Ok(Some(snapshot.clone()))
         }
     }
@@ -1255,5 +1275,77 @@ mod tests {
         evidence.lcia_factor_coverage.counts.matched =
             unsafe_count * evidence.lcia_method_factor_source.method_count;
         assert!(validate_calculation_evidence(&evidence).is_err());
+    }
+
+    #[test]
+    fn fatal_lcia_coverage_gaps_block_solve_binding_while_normal_unmatched_passes() {
+        let mut unmatched_only = complete_evidence("d".repeat(64));
+        unmatched_only.lcia_factor_coverage.coverage_status = "incomplete_coverage".to_owned();
+        unmatched_only.lcia_factor_coverage.counts.matched -= 2;
+        unmatched_only.lcia_factor_coverage.counts.unmatched = 2;
+        unmatched_only.lcia_factor_coverage.by_method[0]
+            .counts
+            .matched -= 2;
+        unmatched_only.lcia_factor_coverage.by_method[0]
+            .counts
+            .unmatched = 2;
+        unmatched_only.lcia_factor_coverage.uncharacterized_evidence =
+            Some(LciaUncharacterizedEvidenceArtifact {
+                artifact_url: "https://example.invalid/gaps.jsonl".to_owned(),
+                artifact_format: UNCHARACTERIZED_ARTIFACT_FORMAT.to_owned(),
+                artifact_sha256: "f".repeat(64),
+                record_count: 2,
+            });
+        ensure_no_fatal_lcia_coverage_gaps(&unmatched_only)
+            .expect("normal unmatched flows must remain allowed");
+        validate_calculation_evidence_binding(Some(&unmatched_only), Some(&unmatched_only))
+            .expect("normal unmatched flows must pass solve binding");
+
+        let mut unsupported_direction = unmatched_only.clone();
+        unsupported_direction.lcia_factor_coverage.counts.unmatched = 0;
+        unsupported_direction
+            .lcia_factor_coverage
+            .counts
+            .unsupported_direction = 2;
+        unsupported_direction.lcia_factor_coverage.by_method[0]
+            .counts
+            .unmatched = 0;
+        unsupported_direction.lcia_factor_coverage.by_method[0]
+            .counts
+            .unsupported_direction = 2;
+        validate_calculation_evidence(&unsupported_direction)
+            .expect("structural validation keeps historical replay possible");
+        let unsupported_err = validate_calculation_evidence_binding(
+            Some(&unsupported_direction),
+            Some(&unsupported_direction),
+        )
+        .expect_err("unsupported_direction must block solve binding");
+        assert!(
+            unsupported_err
+                .to_string()
+                .contains("lcia_factor_coverage_unsupported_direction"),
+            "{unsupported_err}"
+        );
+
+        let mut invalid_amount = unmatched_only;
+        invalid_amount.lcia_factor_coverage.counts.unmatched = 0;
+        invalid_amount.lcia_factor_coverage.counts.invalid = 2;
+        invalid_amount.lcia_factor_coverage.by_method[0]
+            .counts
+            .unmatched = 0;
+        invalid_amount.lcia_factor_coverage.by_method[0]
+            .counts
+            .invalid = 2;
+        validate_calculation_evidence(&invalid_amount)
+            .expect("structural validation keeps historical replay possible");
+        let invalid_err =
+            validate_calculation_evidence_binding(Some(&invalid_amount), Some(&invalid_amount))
+                .expect_err("invalid amount coverage must block solve binding");
+        assert!(
+            invalid_err
+                .to_string()
+                .contains("lcia_factor_coverage_invalid_amount"),
+            "{invalid_err}"
+        );
     }
 }

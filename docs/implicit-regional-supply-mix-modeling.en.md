@@ -25,9 +25,9 @@ checkPaths:
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/signed_flow.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
-lastReviewedNote: "Worker #401: verified opt-in explicit defaultProvider hint primitives leave default implicit regional supply mix modeling and split_by_process_volume routing unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: verified same-process net exchange merging and controlled avoided-burden balancing (BalanceSignMode::AvoidedBurdenSameSign) preserve the existing implicit regional supply-mix geography-tier and annual-volume weighting model unchanged."
 related:
   - AGENTS.md
   - docs/agents/repo-architecture.md

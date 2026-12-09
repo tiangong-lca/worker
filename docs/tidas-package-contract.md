@@ -19,9 +19,9 @@ checkPaths:
   - docs/agents/repo-validation.md
   - docs/scope-closure-contract.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired lca_package_jobs/pgmq functions in package_db.rs and unused PACKAGE_QUEUE_NAME constant; worker_jobs package import/export payloads, fail-closed pgmq CLI guard, and artifact contracts remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: reviewed solver-worker C-01/C-02 changes; package-worker worker_jobs import/export payloads, fail-closed pgmq CLI guard, and package artifact contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

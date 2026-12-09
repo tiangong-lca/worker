@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-06
-lastReviewedCommit: 0f5b42983fe17b841bfaf57b01e14109b1b4e7a8
-lastReviewedNote: "Worker #401: added opt-in explicit defaultProvider resolution primitives, multi-output co-product allocation helper, and cross-repo RFC link while preserving default signed-flow-balance-v1 and tidas-reference-allocation-v5 runtime behavior."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: added same-process/same-flow/direction/location/provider net technosphere exchange merging and controlled avoided-burden balancing (BalanceSignMode::AvoidedBurdenSameSign for negative Product Input and negative Waste Output) while keeping positive co-product Outputs strictly opposite-sign only and preserving QRef/singular/self-loop safeguards."
 related:
   - docs/provider-linking.md
   - docs/rfc-explicit-provider-and-multi-output.md
@@ -63,13 +63,13 @@ c_r = raw_coefficient * reference_scale * selected_allocation_fraction
 c_i = sign(raw_reference_coefficient)
 ```
 
-Flow type determines the next step. Nonzero, non-reference product and waste exchanges form residuals `c_r`. Elementary flows enter the environmental inventory matrix `B`. Other flows are retained for reporting only. An explicit or sparse zero allocation adds no request-root dependencies, matching counts or entries in `A` or `B`. See [Product allocation and historical formats](#product-allocation-and-historical-formats) for field and compatibility rules.
+Flow type determines the next step. Non-reference product and waste exchanges sharing `(process_idx, flow_id, flow_version, direction, location, explicit_provider)` are net-merged first (multiple rows whose sum cancels within closure tolerance are eliminated without spurious edges or unresolved balances, while distinct directions such as feedstock Input vs co-product Output stay separate); remaining nonzero net exchanges form residuals `c_r`. Elementary flows enter the environmental inventory matrix `B` indexed by `(flow_id, flow_version, exchangeDirection)`. Other flows are retained for reporting only. An explicit or sparse zero allocation adds no request-root dependencies, matching counts or entries in `A` or `B`. See [Product allocation and historical formats](#product-allocation-and-historical-formats) for field and compatibility rules.
 
 ## Find eligible reference exchanges
 
 Ordinary public calculations admit Processes with `state_code = 100`. An owner-draft scope also admits state `0` owned by the scoped user. The reserved publication range `101..199`, including published Result `120`, does not confer numerical eligibility. A Process outside the calculation scope does not appear as a rejected candidate.
 
-Worker indexes quantitative reference exchanges by `(Flow UUID, resolved version)`. An explicit `@version` resolves exactly. An omitted version is resolved once within snapshot visibility and then frozen. Several revisions of the same UUID can coexist when actually used. An eligible reference must match that Flow identity, have compatible units and have a coefficient `c_i` opposite in sign to `c_r`. Listing the Flow only in a non-reference exchange does not qualify a Process to supply it. The labels product, waste, input and output alone do not determine the balancing direction.
+Worker indexes quantitative reference exchanges by `(Flow UUID, resolved version)`. An explicit `@version` resolves exactly. An omitted version is resolved once within snapshot visibility and then frozen. Several revisions of the same UUID can coexist when actually used. Standard demand/supply balancing requires matching Flow identity, compatible units, and a reference coefficient `c_i` opposite in sign to `c_r` (`BalanceSignMode::OppositeSignOnly`, yielding nonnegative activity requirements). For controlled avoided-burden exchanges—strictly limited to net-negative `Product` `Input` exchanges (avoided product credit) and net-negative `Waste` `Output` exchanges (avoided waste treatment credit)—Worker applies `BalanceSignMode::AvoidedBurdenSameSign`, requiring `c_i` to share the sign of `c_r` and yielding nonpositive activity requirements `activity_requirement_i = (-c_r / c_i) * w_i <= 0` so `c_r + sum(c_i * activity_requirement_i) = 0`. Positive non-reference co-product `Output` exchanges always remain `OppositeSignOnly` and are never falsely credited. Listing the Flow only in a non-reference exchange does not qualify a Process to supply it.
 
 To check the sign convention, `Waste Input +1000` and `Waste Output -1000` both give a raw coefficient of `−1000` and can balance a positive residual after normalization. `Waste Output +1000` normalizes to `+1` and can balance a negative residual. An eligible reference in the dependent Process itself can also participate. If selected, its contribution enters the diagonal `A[i,i]`.
 
@@ -89,7 +89,7 @@ The default `split_by_process_volume` policy applies the same candidate rules du
 
 ## Write the matrix and check the boundary
 
-Let `w_i` be the normalized supply share. Product allocation has already determined the magnitude of `c_r`. Routing determines which processes meet this requirement. Shares sum to 1 and activity requirements are nonnegative.
+Let `w_i` be the normalized supply share. Product allocation has already determined the magnitude of `c_r`. Routing determines which processes meet this requirement. Shares sum to 1; activity requirements are nonnegative under standard opposite-sign balancing and nonpositive under controlled avoided-burden balancing, while existing quantitative reference validation, self-loop cutoff (`|A[i,i]| >= self_loop_cutoff`), and singular-risk (`|1 - A[i,i]| <= singular_eps`) safeguards remain enforced.
 
 ```text
 activity_requirement_i = (-c_r / c_i) * w_i

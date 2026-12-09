@@ -27,9 +27,9 @@ checkPaths:
   - docs/agents/contracts/scope-closure-external-result.v1.schema.json
   - docs/agents/contracts/scope-closure-provider-result.v1.schema.json
   - docs/agents/contracts/scope-closure-provider-owned-result.v1.schema.json
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: reviewed Phase-2 cleanup removing unreachable retired pgmq/lca_jobs functions from db.rs/queue.rs; scope-closure memory bounds, v4/v3 canonical issue semantics, and staged publication remain unchanged."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: reviewed directional biosphere/LCIA axis, active-snapshot isolation, fatal LCIA coverage gate, and net-merge/avoided-burden balancing; scope-closure memory bounds, v4/v3 canonical issue schemas, and staged publication remain unchanged."
 related:
   - ../../../AGENTS.md
   - ../../../.docpact/config.yaml

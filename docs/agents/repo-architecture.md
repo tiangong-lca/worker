@@ -36,9 +36,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-07
-lastReviewedCommit: dddfee548c3460c8d80d74108f66c6feb345e281
-lastReviewedNote: "Worker #408: removed retired pgmq read/archive mentions from the control-plane pool operational baseline and reviewed Phase-2 cleanup (unused dashmap removal, dead pgmq/lca_jobs/lca_package_jobs function removal, and shared internal result_query pagination/cursor helpers)."
+lastReviewedAt: 2026-12-09
+lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
+lastReviewedNote: "Worker #412: indexed biosphere B rows and LCIA C columns by (flow_id, flow_version, exchangeDirection) (`flow-version-direction-v1`), isolated global private.lca_active_snapshots from user/subset builds, separated fatal unsupported_direction/invalid LCIA coverage gaps from normal unmatched flows, added same-process net exchange merging and controlled avoided-burden negative technosphere balancing (`sparse-signed-flow-balance.v2`), and bumped calculation_contract fingerprint to 86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
@@ -92,6 +92,10 @@ not production model inputs, prepared-model identities or a qualified Study run.
 Keep these constraints in mind before editing `crates/solver-core/**` or worker solve flows:
 
 - The runtime solves the sparse system `Mx = b` with `M = I - A`; preserve that modeling contract when reshaping matrix-build code.
+- Biosphere matrix `B` rows and LCIA matrix `C` columns are indexed by `(flow_id, flow_version, exchangeDirection)` (`BIOSPHERE_AXIS_POLICY = "flow-version-direction-v1"`), eliminating both undirected wrong-direction characterization and snapshot-wide bidirectional flow wiping (`unique_supported_direction_by_flow` is retained solely for explicit historical replay of pre-C-01 release evidence lacking `biosphere_axis_policy`).
+- Non-reference technosphere exchanges sharing `(process_idx, flow_id, flow_version, direction, location, explicit_provider)` are net-merged before provider linking (`sparse-signed-flow-balance.v2`), and controlled avoided-burden negative technosphere credits (`BalanceSignMode::AvoidedBurdenSameSign`) apply exclusively to negative `Product` `Input` and negative `Waste` `Output` exchanges while keeping positive non-reference co-product `Output` exchanges strictly `OppositeSignOnly` and preserving QRef/singular/self-loop safeguards.
+- Only global, non-user, non-subset builds (`include_user_id.is_none()`, blank/absent `data_scope`, empty `request_roots`) may update `private.lca_active_snapshots(scope)`; user-scoped `public_plus_owner_draft` and subset builds never overwrite the global active snapshot pointer.
+- Fatal LCIA coverage gaps (`unsupported_direction > 0`, `invalid > 0`) are separated from normal uncharacterized flows (`unmatched > 0`) and fail closed in matrix readiness, versioned build completion, reusable snapshot validation, and v2 solve binding (`ensure_no_fatal_lcia_coverage_gaps`).
 - For each demand, the UMFPACK wrapper checks the compensated f64 residual of the original system. When its infinity norm exceeds machine epsilon times the demand infinity norm, one correction solve reuses the numeric factorization. The returned activity vector feeds both inventory and impact calculations. This refines the solution of the same signed-flow equations under the existing calculation fingerprint.
 - Do not introduce explicit matrix inversion for solve paths. Reuse factorization or sparse-solve flows instead.
 - Heavy recomputation belongs in async worker jobs, not inline request handlers or API-edge adapters.
