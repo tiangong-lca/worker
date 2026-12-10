@@ -45,7 +45,7 @@ checkPaths:
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
 lastReviewedAt: 2026-12-10
-lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedCommit: 8f2fe777c286eb8f5843776ab05088a3e11e0437
 lastReviewedNote: "Worker #414: hardened C-01/C-02 snapshot_builder net technosphere merge (opposing-sign relative tolerance without 1.0 clamp, zero-row skip, fail-closed overflow, explicit_provider merge key gated on allow_explicit_provider_hints), enforced calculation_fingerprint in reusable_snapshot_policy_matches, aligned sub-epsilon biosphere retention with directional_lcia, and added fail-fast fatal LCIA coverage check before S3 uploads; repo ownership, branch policy, and external API boundaries remain unchanged."
 related:
   - .docpact/config.yaml

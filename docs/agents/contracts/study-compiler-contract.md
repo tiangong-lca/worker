@@ -18,8 +18,8 @@ checkPaths:
   - crates/solver-worker/src/bin/study_compile.rs
   - crates/solver-worker/src/bin/model_calculate.rs
   - docs/agents/contracts/study-compiler-contract.md
-lastReviewedAt: 2026-11-12
-lastReviewedCommit: cbc498fd5d1672e8c2c5a5b225daf8a3a4a4c08d
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 8f2fe777c286eb8f5843776ab05088a3e11e0437
 lastReviewedNote: "Worker #370: reviewed local Model empty/nonempty assertions for CI Rust 1.99 Clippy; numerical expectations, runtime behavior and platform qualification boundaries remain unchanged."
 related:
   - study-p0-calculation-profile.md

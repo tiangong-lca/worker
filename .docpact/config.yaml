@@ -1,7 +1,7 @@
 version: 1
 layout: repo
 lastReviewedAt: "2026-12-10"
-lastReviewedCommit: "1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1"
+lastReviewedCommit: "8f2fe777c286eb8f5843776ab05088a3e11e0437"
 lastReviewedNote: "Worker #414: hardened C-01/C-02 net-merge relative cancellation tolerance, zero-row filtering, overflow fail-closed check, opt-in explicit-provider merge partitioning, calculation_fingerprint reuse gate, directional_lcia sub-epsilon biosphere retention, and pre-upload fatal LCIA coverage rejection; governance rules, ownership, and coverage remain unchanged."
 
 # Keep deterministic governance facts here.
