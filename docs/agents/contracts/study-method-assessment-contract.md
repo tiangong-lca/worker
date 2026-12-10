@@ -18,9 +18,9 @@ checkPaths:
   - crates/solver-worker/tests/fixtures/study-method-assessment/**
   - scripts/*study_method*.py
   - docs/agents/contracts/study-method-*.schema.json
-lastReviewedAt: 2026-11-04
-lastReviewedCommit: 6d33613e2ed969e76a9cb42ab7bf6e9a70b9e352
-lastReviewedNote: "Worker #366: reviewed the hash-bound all-inventory complete-sixteen reachability limit and measured synthetic native capacity. Runtime, schemas, source pins, historical Run coverage and professional qualification remain unchanged."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 3cc1edbe6f7ffb9c21fa5560de6931a65c57d5b0
+lastReviewedNote: "Worker #416: updated source-bridge.json and pinned static bundle/nonregional defaults to lcia_static_cache 1.2.5 (tiangong-lca/data@5bf698d92, EF-3.1-Correction PR #3-#8) while keeping official JRC XML hashes distinct under reviewed_ef31_correction_pr3_to_pr8; schemas, historical Run coverage and professional qualification remain unchanged."
 related:
   - study-analysis-contract.md
   - study-compiler-contract.md
@@ -54,8 +54,10 @@ newline. It is distinct from Study's sorted compact semantic JSON and from the
 whole delivered artifact hash. Embedded authored UTF-8 bytes, including BOMs,
 retain their own raw hashes. Runtime imports neither a sibling repository nor
 restricted XML/PDF originals. A small reviewed source bridge keeps the official
-PM XML hash and the existing data-release XML hash distinct; whitespace-equivalent
-structure never rewrites an original pin or proves rights/geographic suitability.
+JRC EF 3.1 XML hashes and the local `tiangong-lca/data` XML hashes distinct;
+reviewed whitespace-equivalent structure (`reviewed_whitespace_only_xml_structure`)
+or reviewed EF-3.1-Correction sync (`reviewed_ef31_correction_pr3_to_pr8`) never
+rewrites an original pin or proves rights/geographic suitability.
 
 All sixteen primary category and nine decomposition identities are source-bound,
 including exact versions/reference quantities/units and the organic-cancer

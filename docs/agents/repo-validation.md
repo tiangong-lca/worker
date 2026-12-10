@@ -42,7 +42,7 @@ checkPaths:
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
 lastReviewedAt: 2026-12-10
-lastReviewedCommit: 1b2af94b3d2be242fe3afe5d1f2b7ed02393cee1
+lastReviewedCommit: 8f2fe777c286eb8f5843776ab05088a3e11e0437
 lastReviewedNote: "Worker #414: added targeted unit/E2E regression tests for small-amount/zero-row/overflow net-merge handling, opt-in explicit-provider BFS cancellation, calculation_fingerprint snapshot-reuse rejection, directional_lcia sub-epsilon biosphere retention, and pre-upload fatal LCIA coverage gating."
 related:
   - ../../AGENTS.md

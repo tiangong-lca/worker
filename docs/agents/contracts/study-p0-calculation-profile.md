@@ -20,9 +20,9 @@ checkPaths:
   - scripts/check_study_p0_cement.py
   - scripts/test_study_p0_cement.py
   - Makefile
-lastReviewedAt: 2026-11-02
-lastReviewedCommit: d9028e91d549023852dcfb5d37d40faadae3a217
-lastReviewedNote: "Worker #353: offline P0 profile and independently derived qualification baseline; no production calculation or admission change."
+lastReviewedAt: 2026-12-10
+lastReviewedCommit: 3cc1edbe6f7ffb9c21fa5560de6931a65c57d5b0
+lastReviewedNote: "Worker #416: updated real-cement-gate-to-gate.json method evidence digests to lcia_static_cache 1.2.5 (tiangong-lca/data@5bf698d92); numerical subtotals, runtimeEnabled=false, and qualification limits remain unchanged."
 related:
   - ../../lca-api-contract.md
   - ../../provider-linking.md

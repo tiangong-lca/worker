@@ -22,7 +22,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const BRIDGE_SHA256: &str = "eb0ff425a1ecc2dae1e8e6c1660fb672957400bd4c6f266e2453e0cc34fc0b51";
+const BRIDGE_SHA256: &str = "bd1aa4490a38c881d1123da2554fc60260a682163004b090f2a4620f7645fca0";
 #[derive(Debug, Deserialize)]
 struct BridgeFile {
     source_catalog_sha256: String,
@@ -139,6 +139,8 @@ impl TrustedMethods {
                     b.official_xml_sha256 == b.local_xml_sha256
                         || (m.id == "b5c602c6-def3-11e6-bf01-fe55135034f3"
                             && b.equivalence_kind == "reviewed_whitespace_only_xml_structure"
+                            && b.equivalence_evidence_sha256.is_some())
+                        || (b.equivalence_kind == "reviewed_ef31_correction_pr3_to_pr8"
                             && b.equivalence_evidence_sha256.is_some()),
                     "study_method_unreviewed_source_equivalence"
                 );
