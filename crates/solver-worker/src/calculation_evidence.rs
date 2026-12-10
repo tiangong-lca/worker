@@ -20,19 +20,19 @@ pub const UNCHARACTERIZED_ARTIFACT_FORMAT: &str = "lcia-uncharacterized-jsonl:v2
 pub const MISSING_FACTOR_SEMANTICS: &str = "incomplete_coverage_not_zero";
 pub const COVERAGE_COUNT_UNIT: &str = "exchange_method_pair";
 pub const JSON_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
-pub const RELEASE_BUNDLE_VERSION: &str = "1.2.4";
+pub const RELEASE_BUNDLE_VERSION: &str = "1.2.5";
 pub const RELEASE_BUNDLE_MANIFEST_SHA256: &str =
-    "e9b4e7f9a5125bb921efbffba9a4b50711f9ea982e22b500f35211884a0479c5";
+    "5973d9693e58c6efc3d1627a091fbbc6fc22af629074391efb1d9f03b7cf3dab";
 pub const RELEASE_BUNDLE_MANIFEST_CANONICAL_SHA256: &str =
-    "d5bcd0f8e6295eb2a17aa4a41144756c4f19570318e184b231566d002ebb91e3";
+    "38d88637ad72b612437688004b321d0355ebd2e3a78976fb95fc7bd0cbac5a35";
 pub const RELEASE_SOURCE_SNAPSHOT_SHA256: &str =
-    "4efbe0b027969dc2b3b151a84422b3fb749bf1fc2d334c60d1fcf37bf7cc2c11";
+    "f7179fce593e6242579aa1d5f9d10ece6dd96facb83881630cd50d2b0b5eec35";
 pub const RELEASE_METHOD_MANIFEST_SHA256: &str =
-    "801e886d2d02fc57c6815cfae2f33904139597c1665b55ee0f57bcacdd6be609";
+    "e74c49ed8a328271b613f0c3029d2e42d852463346486b08fbeca3fbb2a008be";
 pub const RELEASE_METHOD_IDENTITY_MANIFEST_SHA256: &str =
     "dedd7f932f8418a2babb0a9b3ac93c7c812bda4988f974859ac6981e855a0b19";
 pub const RELEASE_FACTOR_MANIFEST_SHA256: &str =
-    "40ffd33323c9882dbd0b0d9c99982bad1752e311062231bcf1f490ee96f92e96";
+    "77e7323efddb381d9cfd1f83f9b3ed81d89195632c98ded6c8d4c48fd7b77767";
 pub const RELEASE_METHOD_COUNT: u64 = 25;
 const REVIEWED_RELEASE_BUNDLE_MANIFEST_JSON: &str =
     include_str!("lcia_static_cache_bundle_manifest.json");
@@ -1092,7 +1092,10 @@ mod tests {
     #[test]
     fn rejects_reviewed_manifest_metadata_drift_before_execution() {
         let mut source = method_factor_source_contract_fixture();
-        source["bundle_manifest"]["files"]["list"]["byte_size"] = Value::from(25_312);
+        let current_size = source["bundle_manifest"]["files"]["list"]["byte_size"]
+            .as_u64()
+            .expect("list byte_size");
+        source["bundle_manifest"]["files"]["list"]["byte_size"] = Value::from(current_size + 1);
         let error = validate_method_factor_source_request(&source)
             .expect_err("manifest metadata drift must fail during request validation");
         assert!(

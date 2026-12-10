@@ -400,11 +400,11 @@
     }
   ],
   "methodEvidence": {
-    "staticBundleManifestSha256": "e9b4e7f9a5125bb921efbffba9a4b50711f9ea982e22b500f35211884a0479c5",
-    "staticFactorManifestSha256": "40ffd33323c9882dbd0b0d9c99982bad1752e311062231bcf1f490ee96f92e96",
-    "nonregionalDefaultsSha256": "d5ed7b76d96aa6640371fdba12076e129240e01f11e360d374b65fb89f9c3373",
-    "staticListSha256": "38f4bb0c1f43589ae58798e7c6b35f7c9607861c2753c81eb16255a3225867fc",
-    "staticFactorAssetSha256": "3803be483b8b29060e031cdfe401f3c2ed02b68bcd6e0588fd467f9459d45139"
+    "staticBundleManifestSha256": "5973d9693e58c6efc3d1627a091fbbc6fc22af629074391efb1d9f03b7cf3dab",
+    "staticFactorManifestSha256": "77e7323efddb381d9cfd1f83f9b3ed81d89195632c98ded6c8d4c48fd7b77767",
+    "nonregionalDefaultsSha256": "e30917446e0f36cb399a6566dab2837cac3b11b86ead73abb1294eec774e40d4",
+    "staticListSha256": "e78cf9435fb5a31c2e4980cd52bf73b90d20ec21c8d65cccf1734c25f896be33",
+    "staticFactorAssetSha256": "6e4b65120accdb826dafab3b5ec2a3bad0e9ff8ea594307781ef914d3e340815"
   },
   "methods": [
     {
@@ -413,7 +413,7 @@
       "name": "Climate change",
       "unit": "kg CO2 Equivalents",
       "sourcePath": "tiangong_lca_data/lciamethods/6209b35f-9447-40b5-b68c-a1099e3674a0.xml",
-      "sourceXmlSha256": "c0fe31d3c045ae85b64bd85a3bfa41e1f246d664e8f8d463005f37dee003a5a8",
+      "sourceXmlSha256": "70d9b9ff6994eec6dda1367048ae7b3a8ec95345bb28b591521ff2328b679cfb",
       "selectionPolicy": "lcia.nonregional-source-defaults.v1",
       "selectedFactors": [
         {
@@ -446,7 +446,7 @@
       "name": "Acidification",
       "unit": "mol H+ equivalents",
       "sourcePath": "tiangong_lca_data/lciamethods/b5c611c6-def3-11e6-bf01-fe55135034f3.xml",
-      "sourceXmlSha256": "1a09e9e8533cc6f1027f260c2672ca6f8dd231618fe81939ed1fc22d5e066f8f",
+      "sourceXmlSha256": "3ddf1596f4b57efa5798f4d53d7a4eeccff30ff645eadb04ba3082bfc5a57d35",
       "selectionPolicy": "lcia.nonregional-source-defaults.v1",
       "selectedFactors": [
         {
