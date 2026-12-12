@@ -19,9 +19,9 @@ checkPaths:
   - docs/agents/repo-validation.md
   - docs/scope-closure-contract.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-09
-lastReviewedCommit: 21be7e9b7ceac99a261873f07c4fbbefc36bc2dc
-lastReviewedNote: "Worker #412: reviewed solver-worker C-01/C-02 changes; package-worker worker_jobs import/export payloads, fail-closed pgmq CLI guard, and package artifact contracts remain unchanged."
+lastReviewedAt: 2026-12-12
+lastReviewedCommit: ea237be96c9f10d36bd23d6d8c88aa54116e1743
+lastReviewedNote: "Worker #418: reviewed documentation sync updating calculation_fingerprint to live lcia_static_cache 1.2.5 digest 63db28fd10e93afd7902b2bce795f85c63137c7143640d272d3fa6b7a05d9586; package-worker async import/export payloads and artifact contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

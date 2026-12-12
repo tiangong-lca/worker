@@ -25,9 +25,9 @@ checkPaths:
   - docs/edge-function-integration.md
   - docs/frontend-integration.md
   - docs/agents/contracts/scope-closure-memory-and-result-contract.md
-lastReviewedAt: 2026-12-10
-lastReviewedCommit: 3cc1edbe6f7ffb9c21fa5560de6931a65c57d5b0
-lastReviewedNote: "Worker #416: bumped pinned lcia_static_cache bundle and nonregional defaults from 1.2.4 to 1.2.5 (tiangong-lca/data@5bf698d92, EF-3.1-Correction PR #3-#8); method_identity_manifest_sha256 and external API wire contracts remain unchanged."
+lastReviewedAt: 2026-12-12
+lastReviewedCommit: ea237be96c9f10d36bd23d6d8c88aa54116e1743
+lastReviewedNote: "Worker #418: reviewed documentation sync updating calculation_fingerprint to live lcia_static_cache 1.2.5 digest 63db28fd10e93afd7902b2bce795f85c63137c7143640d272d3fa6b7a05d9586; lcia_static_cache 1.2.5 pin and external API wire contracts remain unchanged."
 related:
   - AGENTS.md
   - .docpact/config.yaml

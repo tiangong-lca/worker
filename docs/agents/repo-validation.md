@@ -41,9 +41,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-10
-lastReviewedCommit: 8f2fe777c286eb8f5843776ab05088a3e11e0437
-lastReviewedNote: "Worker #414: added targeted unit/E2E regression tests for small-amount/zero-row/overflow net-merge handling, opt-in explicit-provider BFS cancellation, calculation_fingerprint snapshot-reuse rejection, directional_lcia sub-epsilon biosphere retention, and pre-upload fatal LCIA coverage gating."
+lastReviewedAt: 2026-12-12
+lastReviewedCommit: ea237be96c9f10d36bd23d6d8c88aa54116e1743
+lastReviewedNote: "Worker #418: updated documented calculation_fingerprint to live lcia_static_cache 1.2.5 digest 63db28fd10e93afd7902b2bce795f85c63137c7143640d272d3fa6b7a05d9586 (retiring 86d492d6...); baseline validation commands and proof requirements remain unchanged."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
@@ -254,7 +254,7 @@ explicit CI gate must run it. It does not prove hosted-pooler deployment.
 
 ### Nonregional LCIA source defaults
 
-Run the baseline gates plus the `nonregional_`, `c01_`, and `c02_` snapshot-builder tests and the library `lcia_nonregional`, `calculation_contract`, `calculation_evidence`, `signed_flow`, `readiness`, `db`, `queue`, and `snapshot_source_closure` tests. Cover exact `(flow_id, flow_version, exchangeDirection)` biosphere `B` / LCIA `C` axis separation across both Mode A (`directional_lcia = false`) and Mode B (`directional_lcia = true`), dual-direction opposite-sign CFs (e.g., Water use), zero wrong-direction characterization on Output-only CFs, preservation of historical `unique_supported_direction_by_flow` replay only when `biosphere_axis_policy` is absent, fatal (`unsupported_direction > 0`, `invalid > 0`) versus normal (`unmatched > 0`) LCIA coverage separation across readiness/build/reuse/solve gates, isolation of global `private.lca_active_snapshots` from `include_user_id`/`data_scope`/`request_roots` builds, same-process net exchange merging and controlled avoided-burden balancing (`BalanceSignMode::AvoidedBurdenSameSign` for negative Product Input and negative Waste Output while leaving positive co-product Outputs uncredited and preserving singular/self-loop safeguards), and calculation contract fingerprint invalidation (`6eeab568...` retired -> `86d492d6536391163c9105fb2ac9cf753f08b544f01f3ef8920b80b92c694cf5`).
+Run the baseline gates plus the `nonregional_`, `c01_`, and `c02_` snapshot-builder tests and the library `lcia_nonregional`, `calculation_contract`, `calculation_evidence`, `signed_flow`, `readiness`, `db`, `queue`, and `snapshot_source_closure` tests. Cover exact `(flow_id, flow_version, exchangeDirection)` biosphere `B` / LCIA `C` axis separation across both Mode A (`directional_lcia = false`) and Mode B (`directional_lcia = true`), dual-direction opposite-sign CFs (e.g., Water use), zero wrong-direction characterization on Output-only CFs, preservation of historical `unique_supported_direction_by_flow` replay only when `biosphere_axis_policy` is absent, fatal (`unsupported_direction > 0`, `invalid > 0`) versus normal (`unmatched > 0`) LCIA coverage separation across readiness/build/reuse/solve gates, isolation of global `private.lca_active_snapshots` from `include_user_id`/`data_scope`/`request_roots` builds, same-process net exchange merging and controlled avoided-burden balancing (`BalanceSignMode::AvoidedBurdenSameSign` for negative Product Input and negative Waste Output while leaving positive co-product Outputs uncredited and preserving singular/self-loop safeguards), and calculation contract fingerprint invalidation (`6eeab568...` and `86d492d6...` retired -> `63db28fd10e93afd7902b2bce795f85c63137c7143640d272d3fa6b7a05d9586` for `lcia_static_cache 1.2.5`).
 
 Verify the checked-in prepared defaults against the original Data checkout and unchanged Platform cache (both are read-only):
 
