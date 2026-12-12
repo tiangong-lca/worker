@@ -36,9 +36,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-10
-lastReviewedCommit: 8f2fe777c286eb8f5843776ab05088a3e11e0437
-lastReviewedNote: "Worker #414: hardened net technosphere exchange merging (opposing-sign relative cancellation tolerance, zero-row filtering, fail-closed overflow, explicit_provider key gated on allow_explicit_provider_hints), added calculation_fingerprint verification to reusable_snapshot_policy_matches, aligned compile_scope_graph_from_source sub-epsilon biosphere retention with directional_lcia, and added pre-upload fail-fast fatal LCIA coverage rejection via calculation_evidence::ensure_no_fatal_lcia_coverage_counts."
+lastReviewedAt: 2026-12-12
+lastReviewedCommit: ea237be96c9f10d36bd23d6d8c88aa54116e1743
+lastReviewedNote: "Worker #418: reviewed documentation sync updating calculation_fingerprint to live lcia_static_cache 1.2.5 digest 63db28fd10e93afd7902b2bce795f85c63137c7143640d272d3fa6b7a05d9586; crate boundaries, solver invariants, and stable path map remain unchanged."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
