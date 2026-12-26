@@ -14,9 +14,9 @@ checkPaths:
   - .github/dependabot.yml
   - .github/workflows/python-validator.yml
   - docs/agents/dependency-maintenance.md
-lastReviewedAt: 2026-10-16
-lastReviewedCommit: 3abc6502b0582448a562c4263e63215196eb184a
-lastReviewedNote: 'Worker #322: bounded Cargo/pip/Actions monitoring reuses Rust CI and adds scoped synthetic Python validation; native, data, model and hosted qualification remain separate.'
+lastReviewedAt: 2026-12-26
+lastReviewedCommit: d9130fc4975473c0cf33516e2427d866c1039e32
+lastReviewedNote: 'Worker: adds fail-closed opt-in isolated local Linux runner routing via CI_LOCAL_PLATFORMS in python-validator.yml and ai-doc-lint.yml; native, data, model, Rust CI, and hosted qualification boundaries remain unchanged.'
 related:
   - ../../AGENTS.md
   - repo-validation.md
