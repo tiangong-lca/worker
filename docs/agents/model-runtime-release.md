@@ -16,8 +16,8 @@ checkPaths:
   - scripts/collect_model_release_sources.py
   - scripts/verify_model_release_assets.py
   - scripts/package_model_runtime.py
-lastReviewedAt: 2026-12-23
-lastReviewedCommit: fe31d43a7b496a4c4d35f4bedac027b9a1c4ef5e
+lastReviewedAt: 2026-12-27
+lastReviewedCommit: a04a45dda851f5c5b7caaf3518ac0bdef7788205
 related:
   - repo-validation.md
   - contracts/study-compiler-contract.md

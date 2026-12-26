@@ -32,7 +32,27 @@ jobs:
             platform: darwin-arm64
           - runner: windows-2025
             platform: win32-x64
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{
+        (
+          github.repository == 'tiangong-lca/worker' &&
+          github.repository_id == '1172334262' &&
+          github.repository_owner_id == '327771381' &&
+          github.actor != 'dependabot[bot]' &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (
+              github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login != 'dependabot[bot]'
+            )
+          ) &&
+          matrix.runner == 'macos-15' &&
+          contains(format(',{0},', vars.CI_LOCAL_PLATFORMS), ',darwin-arm64,')
+        ) && fromJSON(format('["self-hosted","tg-worker-darwin-arm64","tg-run-{0}-{1}"]', github.run_id, github.run_attempt))
+        || matrix.runner
+      }}
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -65,7 +85,10 @@ jobs:
           fi
       - name: Install Apple Silicon native build tools
         if: runner.os == 'macOS'
-        run: brew install suite-sparse pkg-config cmake
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1 || [ ! -d "$(brew --prefix suite-sparse 2>/dev/null || echo /opt/homebrew/opt/suite-sparse)" ]; then
+            brew install suite-sparse pkg-config cmake
+          fi
       - name: Build, package and relocate on Unix
         if: runner.os != 'Windows'
         shell: bash
@@ -119,7 +142,8 @@ jobs:
           set -euo pipefail
           mkdir cli-consumer
           (cd cli-consumer && pnpm --ignore-workspace add --ignore-scripts --registry=https://registry.npmjs.org "@tiangong-lca/cli@${MODEL_CLI_VERSION}")
-          python scripts/qualify_model_cli.py --cli cli-consumer/node_modules/@tiangong-lca/cli/bin/tiangong-lca.js --package model-package --input qualification/input-3.json --version "$MODEL_CLI_VERSION" --output qualification/cli-qualification.json
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/qualify_model_cli.py --cli cli-consumer/node_modules/@tiangong-lca/cli/bin/tiangong-lca.js --package model-package --input qualification/input-3.json --version "$MODEL_CLI_VERSION" --output qualification/cli-qualification.json
       - name: Assemble public release assets
         shell: bash
         env:
@@ -131,7 +155,8 @@ jobs:
           cp release-sources/sources.tar.gz "release-assets/model-runtime-${MODEL_PLATFORM}-sources.tar.gz"
           cp qualification/qualification.json "release-assets/model-runtime-${MODEL_PLATFORM}-qualification.json"
           cp qualification/cli-qualification.json "release-assets/model-runtime-${MODEL_PLATFORM}-cli-qualification.json"
-          python -c 'import json,os,pathlib; p=pathlib.Path("release-assets")/ ("model-runtime-"+os.environ["MODEL_PLATFORM"]+"-provenance.json"); p.write_text(json.dumps({"repository":os.environ["GITHUB_REPOSITORY"],"commit":os.environ["GITHUB_SHA"],"workflow":os.environ["GITHUB_WORKFLOW_REF"],"run":os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"],"platform":os.environ["MODEL_PLATFORM"],"methodCacheCommit":"0216db1a839d7425887b7dd47865473cae68a99f"},indent=2)+"\n")'
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -c 'import json,os,pathlib; p=pathlib.Path("release-assets")/ ("model-runtime-"+os.environ["MODEL_PLATFORM"]+"-provenance.json"); p.write_text(json.dumps({"repository":os.environ["GITHUB_REPOSITORY"],"commit":os.environ["GITHUB_SHA"],"workflow":os.environ["GITHUB_WORKFLOW_REF"],"run":os.environ["GITHUB_SERVER_URL"]+"/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+os.environ["GITHUB_RUN_ID"],"platform":os.environ["MODEL_PLATFORM"],"methodCacheCommit":"0216db1a839d7425887b7dd47865473cae68a99f"},indent=2)+"\n")'
       - name: Preserve qualified packages and source evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

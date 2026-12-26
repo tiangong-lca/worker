@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-12-23"
-lastReviewedCommit: "fe31d43a7b496a4c4d35f4bedac027b9a1c4ef5e"
-lastReviewedNote: "Worker #436 reviewed explicit historical production, original method-source binding and isolated execution identity. Ordinary worker and publication contracts retain their existing rules."
+lastReviewedAt: "2026-12-27"
+lastReviewedCommit: "a04a45dda851f5c5b7caaf3518ac0bdef7788205"
+lastReviewedNote: "Added fail-closed opt-in darwin-arm64 CI_LOCAL_PLATFORMS routing for macos-15 in model-runtime.yml with pre-installed native tool guards and python3 fallback; worker and publication contracts retain their existing rules."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.
