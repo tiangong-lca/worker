@@ -10,7 +10,17 @@ on:
 
 jobs:
   ai-doc-lint:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        (
+          github.repository == 'tiangong-lca/worker' &&
+          github.repository_id == '1172334262' &&
+          github.repository_owner_id == '327771381' &&
+          github.actor != 'dependabot[bot]' &&
+          contains(format(',{0},', vars.CI_LOCAL_PLATFORMS), ',linux-x64,')
+        ) && fromJSON(format('["self-hosted","tg-worker-linux-x64","tg-run-{0}-{1}"]', github.run_id, github.run_attempt))
+        || 'ubuntu-latest'
+      }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
