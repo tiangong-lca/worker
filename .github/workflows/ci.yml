@@ -176,6 +176,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
+        env:
+          HDF5_USE_FILE_LOCKING: ${{ runner.environment == 'github-hosted' && '' || 'FALSE' }}
+          RUST_TEST_THREADS: ${{ runner.environment == 'github-hosted' && '' || '8' }}
         run: cargo test --workspace --all-features
       - name: Queue transport fault recovery
         run: |
