@@ -14,9 +14,9 @@ checkPaths:
   - .github/dependabot.yml
   - .github/workflows/python-validator.yml
   - docs/agents/dependency-maintenance.md
-lastReviewedAt: 2026-12-26
-lastReviewedCommit: d9130fc4975473c0cf33516e2427d866c1039e32
-lastReviewedNote: 'Worker: adds fail-closed opt-in isolated local Linux runner routing via CI_LOCAL_PLATFORMS in python-validator.yml and ai-doc-lint.yml; native, data, model, Rust CI, and hosted qualification boundaries remain unchanged.'
+lastReviewedAt: "2026-12-29"
+lastReviewedCommit: "330e458484806a46205798ab2e5c7a0347ae611f"
+lastReviewedNote: "Consolidated ci.yml into compile-once rust-verify on isolated local Linux pool with local PG16 and sccache, switched python-validator to uv, and replaced cargo install docpact with verified prebuilt 0.1.9."
 related:
   - ../../AGENTS.md
   - repo-validation.md

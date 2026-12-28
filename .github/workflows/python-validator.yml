@@ -53,7 +53,12 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' && 'pip' || '' }}
           cache-dependency-path: tools/bw25-validator/pyproject.toml
       - name: Install validator dependencies
-        run: python -m pip install ./tools/bw25-validator
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$(command -v python)" --cache-dir "${RUNNER_TEMP}/uv-cache" ./tools/bw25-validator
+          else
+            python -m pip install ./tools/bw25-validator
+          fi
       - name: Verify installed dependency consistency
         run: python -m pip check
       - name: Record installed dependency versions

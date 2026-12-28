@@ -1,8 +1,8 @@
 version: 1
 layout: repo
-lastReviewedAt: "2026-12-27"
-lastReviewedCommit: "ccbd971cf4943f4ff0929f9b6b8592d0ba2140d4"
-lastReviewedNote: "Added fail-closed opt-in darwin-arm64 CI_LOCAL_PLATFORMS routing for macos-15 in model-runtime.yml with pre-installed native tool guards and python3 fallback; worker and publication contracts retain their existing rules."
+lastReviewedAt: "2026-12-29"
+lastReviewedCommit: "330e458484806a46205798ab2e5c7a0347ae611f"
+lastReviewedNote: "Consolidated ci.yml into compile-once rust-verify on isolated local Linux pool with local PG16 and sccache, switched python-validator to uv, and replaced cargo install docpact with verified prebuilt 0.1.9."
 
 # Keep deterministic governance facts here.
 # AGENTS.md remains the repo contract entrypoint.

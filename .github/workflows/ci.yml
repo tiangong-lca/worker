@@ -74,7 +74,26 @@ jobs:
   python-contracts:
     needs: plan
     if: needs.plan.outputs.mode != 'docs-only'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        (
+          github.repository == 'tiangong-lca/worker' &&
+          github.repository_id == '1172334262' &&
+          github.repository_owner_id == '327771381' &&
+          github.actor != 'dependabot[bot]' &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (
+              github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login != 'dependabot[bot]'
+            )
+          ) &&
+          contains(format(',{0},', vars.CI_LOCAL_PLATFORMS), ',linux-x64,')
+        ) && fromJSON(format('["self-hosted","tg-worker-linux-x64","tg-run-{0}-{1}"]', github.run_id, github.run_attempt))
+        || 'ubuntu-latest'
+      }}
     steps:
       - uses: actions/checkout@v7
       - name: Native cache identity tests
@@ -86,28 +105,63 @@ jobs:
       - name: Study method independent Decimal oracle
         run: make study-method-check
       - name: Install patchelf for local model package tests
-        run: sudo apt-get update && sudo apt-get install -y patchelf
+        run: |
+          if ! command -v patchelf >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y patchelf
+          fi
       - name: Local Model package contract tests
         run: PYTHONPATH=scripts python3 -m unittest scripts/test_package_model_runtime.py
 
-  rust-lint:
+  rust-verify:
     needs: plan
     if: needs.plan.outputs.mode != 'docs-only'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        (
+          github.repository == 'tiangong-lca/worker' &&
+          github.repository_id == '1172334262' &&
+          github.repository_owner_id == '327771381' &&
+          github.actor != 'dependabot[bot]' &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (
+              github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login != 'dependabot[bot]'
+            )
+          ) &&
+          contains(format(',{0},', vars.CI_LOCAL_PLATFORMS), ',linux-x64,')
+        ) && fromJSON(format('["self-hosted","tg-worker-linux-x64","tg-run-{0}-{1}"]', github.run_id, github.run_attempt))
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
-      - name: Install SuiteSparse dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsuitesparse-dev libopenblas-dev liblapack-dev pkg-config patchelf
+      - name: Install SuiteSparse and PostgreSQL dependencies
+        run: |
+          if ! dpkg -s libsuitesparse-dev libopenblas-dev liblapack-dev pkg-config postgresql-client postgresql patchelf >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y libsuitesparse-dev libopenblas-dev liblapack-dev pkg-config postgresql-client postgresql patchelf
+          fi
       - name: Fingerprint installed native environment
+        if: runner.environment == 'github-hosted'
         id: native
         run: python3 scripts/ci_native_fingerprint.py >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Configure local sccache on self-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            echo "RUSTC_WRAPPER=$(command -v sccache)" >> "$GITHUB_ENV"
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+          fi
       - name: Restore dependency compilation cache
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: native-${{ steps.native.outputs.native_hash }}-${{ hashFiles('scripts/ci_native_fingerprint.py', 'scripts/test_ci_native_fingerprint.py', '.github/workflows/ci.yml', 'Makefile') }}
@@ -121,77 +175,25 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-  rust-build:
-    needs: plan
-    if: needs.plan.outputs.mode != 'docs-only'
-    runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install SuiteSparse dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsuitesparse-dev libopenblas-dev liblapack-dev pkg-config postgresql-client patchelf
-      - name: Fingerprint installed native environment
-        id: native
-        run: python3 scripts/ci_native_fingerprint.py >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Restore dependency compilation cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The custom key precedes every restore prefix, including lockfile fallbacks.
-          key: native-${{ steps.native.outputs.native_hash }}-${{ hashFiles('scripts/ci_native_fingerprint.py', 'scripts/test_ci_native_fingerprint.py', '.github/workflows/ci.yml', 'Makefile') }}
-          add-rust-environment-hash-key: "true"
-          env-vars: "PKG_CONFIG LD CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG"
-          cache-bin: "false"
-          cache-workspace-crates: "false"
-          cache-all-crates: "false"
-          cache-on-failure: "false"
       - name: Test
         run: cargo test --workspace --all-features
       - name: Queue transport fault recovery
-        env:
-          WORKER_CLAIM_TEST_PORT: "5432"
-        run: ./scripts/test_worker_claim_recovery.sh
-
-  rust-study-qualification:
-    needs: plan
-    if: needs.plan.outputs.mode != 'docs-only'
-    runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install SuiteSparse dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsuitesparse-dev libopenblas-dev liblapack-dev pkg-config patchelf
-      - name: Fingerprint installed native environment
-        id: native
-        run: python3 scripts/ci_native_fingerprint.py >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Restore dependency compilation cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: native-${{ steps.native.outputs.native_hash }}-${{ hashFiles('scripts/ci_native_fingerprint.py', 'scripts/test_ci_native_fingerprint.py', '.github/workflows/ci.yml', 'Makefile') }}
-          add-rust-environment-hash-key: "true"
-          env-vars: "PKG_CONFIG LD CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG"
-          cache-bin: "false"
-          cache-workspace-crates: "false"
-          cache-all-crates: "false"
-          cache-on-failure: "false"
+        run: |
+          set -euo pipefail
+          pg_bin="$(dirname "$(ls -1 /usr/lib/postgresql/*/bin/pg_ctl | sort -V | tail -n 1)")"
+          pgdata="$RUNNER_TEMP/pgdata-worker-claim"
+          pgsock="$RUNNER_TEMP/pgsock-worker-claim"
+          rm -rf "$pgdata" "$pgsock"
+          mkdir -p "$pgdata" "$pgsock"
+          "$pg_bin/initdb" -D "$pgdata" -U postgres --auth=trust --no-sync >/dev/null
+          "$pg_bin/pg_ctl" -D "$pgdata" -l "$RUNNER_TEMP/pg-worker-claim.log" -o "-h 127.0.0.1 -p 5432 -k $pgsock" start
+          cleanup_pg() { "$pg_bin/pg_ctl" -D "$pgdata" stop -m immediate >/dev/null 2>&1 || true; }
+          trap cleanup_pg EXIT
+          for _ in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          WORKER_CLAIM_TEST_PORT=5432 ./scripts/test_worker_claim_recovery.sh
       - name: Study advanced native component qualification
         env:
           RUST_TEST_THREADS: "1"
@@ -206,7 +208,7 @@ jobs:
 
   rust:
     if: always()
-    needs: [plan, python-contracts, rust-lint, rust-build, rust-study-qualification]
+    needs: [plan, python-contracts, rust-verify]
     runs-on: ubuntu-latest
     steps:
       - name: Verify worker CI gates
@@ -214,20 +216,14 @@ jobs:
           MODE: ${{ needs.plan.outputs.mode }}
           PLAN_RESULT: ${{ needs.plan.result }}
           PYTHON_RESULT: ${{ needs.python-contracts.result }}
-          LINT_RESULT: ${{ needs.rust-lint.result }}
-          RUST_RESULT: ${{ needs.rust-build.result }}
-          STUDY_RESULT: ${{ needs.rust-study-qualification.result }}
+          RUST_RESULT: ${{ needs.rust-verify.result }}
         run: |
           set -euo pipefail
           test "$PLAN_RESULT" = "success"
           if [ "$MODE" = "docs-only" ]; then
             test "$PYTHON_RESULT" = "skipped" -o "$PYTHON_RESULT" = "success"
-            test "$LINT_RESULT" = "skipped" -o "$LINT_RESULT" = "success"
             test "$RUST_RESULT" = "skipped" -o "$RUST_RESULT" = "success"
-            test "$STUDY_RESULT" = "skipped" -o "$STUDY_RESULT" = "success"
           else
             test "$PYTHON_RESULT" = "success"
-            test "$LINT_RESULT" = "success"
             test "$RUST_RESULT" = "success"
-            test "$STUDY_RESULT" = "success"
           fi

@@ -36,9 +36,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-27
-lastReviewedCommit: ccbd971cf4943f4ff0929f9b6b8592d0ba2140d4
-lastReviewedNote: "Worker #447. Reviewed sparse method selection, calculation evidence, snapshot reuse and release sidecars."
+lastReviewedAt: "2026-12-29"
+lastReviewedCommit: "330e458484806a46205798ab2e5c7a0347ae611f"
+lastReviewedNote: "Consolidated ci.yml into compile-once rust-verify on isolated local Linux pool with local PG16 and sccache, switched python-validator to uv, and replaced cargo install docpact with verified prebuilt 0.1.9."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
