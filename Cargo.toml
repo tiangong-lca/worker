@@ -23,7 +23,7 @@ hdf5 = "0.8"
 hdf5-sys = { version = "0.8", features = ["static", "zlib"] }
 flate2 = "1"
 fs2 = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
 parquet = { version = "59.2.0", default-features = false, features = ["arrow", "zstd"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
